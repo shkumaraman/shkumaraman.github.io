@@ -257,20 +257,27 @@ h2.sec {
 
 .create {
   width: 100%;
-  padding: 13px;
+  padding: 16px 13px;
   font-size: 15px;
   font-weight: 700;
   border-radius: 12px;
-  display: inline-flex;
+  display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .create svg {
-  width: 19px;
-  height: 19px;
+  width: 38px;
+  height: 38px;
   flex-shrink: 0;
+  display: block;
+}
+
+.create span {
+  display: block;
+  line-height: 1.2;
 }
 
 .chips {
@@ -356,15 +363,9 @@ h2.sec {
   flex: none;
   width: 40px;
   height: 40px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  color: #fff;
-}
-
-.ric svg {
-  width: 18px;
-  height: 18px;
+  border-radius: 10px;
+  object-fit: cover;
+  display: block;
 }
 
 .rb {
@@ -1427,11 +1428,6 @@ const BACKEND_URL = "{{ page.backend_url }}";
   const VIMEO_SRC = "https://player.vimeo.com/api/player.js";
 
   const $ = id => document.getElementById(id);
-  const ICON = {
-    lock: '<path d="M7 11V8a5 5 0 0 1 10 0v3M6 11h12v9H6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
-    globe: '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18" fill="none" stroke="currentColor" stroke-width="2"/>'
-  };
-  const svg = k => '<svg viewBox="0 0 24 24">' + ICON[k] + '</svg>';
   const TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
   const SHARE_ICO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.59 13.51l6.83 3.98M15.41 6.51l-6.82 3.98"/></svg>';
   const CHECK_ICO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
@@ -1462,6 +1458,23 @@ const BACKEND_URL = "{{ page.backend_url }}";
     drive: ["drive.google.com"],
     spotify: ["spotify.com"]
   };
+
+  const shuffleOrder = {};
+  function shuffleRank(r) {
+    if (!(r.id in shuffleOrder)) shuffleOrder[r.id] = Math.random();
+    return shuffleOrder[r.id];
+  }
+
+  function nudge(el, centered) {
+    if (!el || !el.animate || window.innerWidth > 768) return;
+    const base = centered ? "translateX(-50%) " : "";
+    el.animate([
+      { transform: base + "translateY(0)" },
+      { transform: base + "translateY(-52px)", offset: 0.12 },
+      { transform: base + "translateY(-52px)", offset: 0.88 },
+      { transform: base + "translateY(0)" }
+    ], { duration: 3500, delay: 500, easing: "ease" });
+  }
 
   function mediaKind(u) {
     let path = "";
@@ -1626,7 +1639,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     box.textContent = "";
     const list = rooms
       .filter(r => PLATFORMS.some(p => p.id === r.platform) && (filter === "all" || r.privacy === filter))
-      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      .sort((a, b) => shuffleRank(a) - shuffleRank(b));
 
     if (!list.length) {
       const d = document.createElement("div");
@@ -1644,10 +1657,10 @@ const BACKEND_URL = "{{ page.backend_url }}";
       const priv = r.privacy === "private";
       const el = document.createElement("div");
       el.className = "room";
-      const ic = document.createElement("div");
+      const ic = document.createElement("img");
       ic.className = "ric";
-      ic.style.background = P(r.platform).color;
-      ic.innerHTML = svg(priv ? "lock" : "globe");
+      ic.src = "logo.png";
+      ic.alt = "";
       const rb = document.createElement("div");
       rb.className = "rb";
       const t = document.createElement("div");
@@ -1850,6 +1863,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     roomPeers = [];
     $("home").style.display = "none";
     $("view").style.display = "flex";
+    nudge($("view"), true);
     $("vt").textContent = r.title;
     $("vm").textContent = pname(r) + " · " + (r.privacy === "private" ? "Private" : "Public") + " · hosted by " + displayNick(r.host || "Host");
     const isHost = canDelete(r);
@@ -2381,6 +2395,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
 
   render();
   connectSocket();
+  nudge(document.querySelector(".sr-app"), false);
 })();
 {% endraw %}
 </script>
