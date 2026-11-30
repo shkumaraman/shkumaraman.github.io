@@ -18,17 +18,7 @@ backend_url: "https://your-render-app.onrender.com"
 .dot.on{background:#22c55e}
 h2.sec{font-size:1.05rem;margin:26px 0 12px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.tile{border:0;border-radius:16px;color:#fff;font:inherit;font-weight:700;font-size:1rem;padding:16px 12px;cursor:pointer;transition:transform .15s}
-.tile:active{transform:scale(.97)}
 .sr-app button:focus-visible,.sr-app input:focus-visible{outline:3px solid #3ea6ff;outline-offset:2px}
-.yt{background:#e5251b}
-.dm{background:#0066dc}
-.vm{background:#1ab7ea}
-.tw{background:#9146ff}
-.kk{background:#1f9d3a}
-.ar{background:#334155}
-.gd{background:#1a73e8}
-.sp{background:#1db954}
 .cu{background:var(--card);color:var(--fg);border:2px dashed var(--line);grid-column:1/-1}
 .btn{padding:10px 16px;border-radius:12px;border:1px solid var(--line);font:inherit;font-weight:600;font-size:.9rem;cursor:pointer;background:transparent;color:var(--fg)}
 .btn.go{background:var(--accent);border-color:var(--accent);color:#fff}
@@ -86,6 +76,9 @@ h2.sec{font-size:1.05rem;margin:26px 0 12px}
 .player{position:relative;aspect-ratio:16/9;background:#000;border-radius:16px;overflow:hidden;margin-bottom:10px}
 .player iframe,.player video{position:absolute;inset:0;width:100%;height:100%;border:0;background:#000}
 .player video{object-fit:contain}
+.player img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.player audio{position:absolute;left:12px;right:12px;top:50%;transform:translateY(-50%);width:calc(100% - 24px)}
+.create{width:100%;padding:16px;font-size:1rem;border-radius:16px}
 .noembed{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;text-align:center;color:#fff;font-size:.92rem}
 .noembed .btn{background:#fff;color:#111;border-color:#fff}
 .pop{position:absolute;right:8px;top:8px;z-index:3;font-size:.75rem;color:#fff;background:rgba(0,0,0,.65);padding:5px 10px;border-radius:99px;text-decoration:none;border:0;cursor:pointer}
@@ -111,7 +104,7 @@ h2.sec{font-size:1.05rem;margin:26px 0 12px}
       <span id="stext">Connecting</span>
     </div>
   </div>
-  <div class="grid" id="grid"></div>
+  <button class="btn go create" id="createBtn" type="button">Create Room</button>
   <h2 class="sec">Open rooms</h2>
   <div class="chips" id="chips">
     <button class="chip on" data-f="all" type="button">All</button>
@@ -160,13 +153,11 @@ h2.sec{font-size:1.05rem;margin:26px 0 12px}
 
 <div class="overlay" id="ovStart" role="dialog" aria-modal="true" aria-label="Start room">
   <div class="dlg">
-    <h3 id="sh">Start a room</h3>
-    <div id="siteBox" style="display:none"><label for="sn">Site name</label><input id="sn" type="text" maxlength="30" placeholder="e.g. Custom Site" autocomplete="off"></div>
-    <div id="linkBox">
-      <label for="sl" id="slb">Link</label>
-      <input id="sl" type="text" inputmode="url" placeholder="https://..." autocomplete="off">
-    </div>
-    <label for="st">What are you watching?</label><input id="st" type="text" maxlength="80" placeholder="e.g. Movie Night" autocomplete="off">
+    <h3 id="sh">Create Room</h3>
+    <label for="st">Title</label><input id="st" type="text" maxlength="80" placeholder="e.g. Movie Night" autocomplete="off">
+    <label for="sl">Link</label>
+    <input id="sl" type="text" inputmode="url" placeholder="https://..." autocomplete="off">
+    <div class="hint">YouTube, Vimeo, Twitch, mp4, m3u8, MP3, GIF or image link</div>
     <label>Room type</label>
     <div class="seg" id="privSeg"><button class="chip on" data-v="public" type="button">Public</button><button class="chip" data-v="private" type="button">Private (passcode)</button></div>
     <div id="codeBox" style="display:none"><label for="sc">Passcode</label><input id="sc" type="text" maxlength="20" placeholder="Share it with friends" autocomplete="off"></div>
@@ -213,7 +204,23 @@ const PLATFORMS=[
 ];
 
 const P=id=>PLATFORMS.find(p=>p.id===id)||PLATFORMS[PLATFORMS.length-1];
-const pname=r=>r.platform==="custom"?(r.site||"Custom"):P(r.platform).name;
+const pname=r=>r.platform==="custom"?"Link":P(r.platform).name;
+const HOSTS={youtube:["youtube.com","youtu.be"],dailymotion:["dailymotion.com","dai.ly"],vimeo:["vimeo.com"],twitch:["twitch.tv"],kick:["kick.com"],archive:["archive.org"],drive:["drive.google.com"],spotify:["spotify.com"]};
+function mediaKind(u){
+  let path="";
+  try{path=new URL(u).pathname}catch(e){return null}
+  if(/\.(jpe?g|png|gif|webp|avif|bmp)$/i.test(path))return"image";
+  if(/\.(mp3|wav|m4a|aac|flac|oga|opus)$/i.test(path))return"audio";
+  if(/\.(mp4|m4v|webm|ogg|mov|m3u8)$/i.test(path))return"video";
+  return null;
+}
+function detectPlatform(u){
+  if(mediaKind(u))return"custom";
+  let h="";
+  try{h=new URL(u).hostname.toLowerCase()}catch(e){return"custom"}
+  for(const k in HOSTS)if(HOSTS[k].some(d=>h===d||h.endsWith("."+d)))return k;
+  return"custom";
+}
 const isSafeUrl=u=>/^https?:\/\//i.test(String(u||""));
 function openUrl(u){if(isSafeUrl(u))window.open(u,"_blank","noopener")}
 function fixUrl(u){u=u.trim();if(!u)return"";if(!/^https?:\/\//i.test(u))u="https://"+u;try{new URL(u);return u}catch(e){return null}}
@@ -234,7 +241,7 @@ window.addEventListener("nicknameUpdated",e=>{
 });
 
 let rooms=[],filter="all",ws=null,wsConnected=false,autoJoinDone=false,reconnectTimer=null;
-let platform=null,privacy="public",joining=null,pending=null,delRoom=null;
+let privacy="public",joining=null,pending=null,delRoom=null;
 let cur=null,curCode="",roomPeers=[],recreateTried=false;
 let local=null,pcs={},auds={},muted=false,pend={},offerAt={};
 let syncAd=null,syncTimer=null,syncLast=null,syncSentAt=0,hlsInst=null;
@@ -259,26 +266,15 @@ const closeAll=()=>document.querySelectorAll(".overlay").forEach(o=>o.classList.
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeAll()});
 document.querySelectorAll(".overlay").forEach(o=>o.addEventListener("click",e=>{if(e.target===o)closeAll()}));
 
-PLATFORMS.forEach(p=>{
-  const b=document.createElement("button");b.className="tile "+p.cls;b.type="button";b.textContent=p.name;
-  b.addEventListener("click",()=>startDialog(p));$("grid").appendChild(b);
-});
-
-function startDialog(p){
-  platform=p;
-  const isCustom=p.id==="custom";
-  $("sh").textContent=isCustom?"Start a room on any link":"Start a "+p.name+" room";
-  $("siteBox").style.display=isCustom?"block":"none";
-  $("sn").value="";
+function startDialog(){
   $("sl").value="";
-  $("sl").placeholder=p.ph||"https://...";
-  $("slb").textContent=isCustom?"Video or Site Link":"Link";
   $("st").value="";
   $("sc").value="";
   $("serr").textContent="";
   $("ovStart").classList.add("open");
-  (isCustom?$("sn"):$("sl")).focus();
+  $("st").focus();
 }
+$("createBtn").addEventListener("click",startDialog);
 
 document.querySelectorAll("#privSeg .chip").forEach(c=>c.addEventListener("click",()=>{
   privacy=c.dataset.v;
@@ -288,27 +284,25 @@ document.querySelectorAll("#privSeg .chip").forEach(c=>c.addEventListener("click
 
 $("sCancel").addEventListener("click",closeAll);
 $("sGo").addEventListener("click",()=>{
-  const isCustom=platform.id==="custom";
-  const site=$("sn").value.trim();
   const title=$("st").value.trim();
   const code=$("sc").value.trim();
   const fail=m=>{$("serr").textContent=m};
 
-  if(isCustom&&!site)return fail("Enter a site name.");
-
+  if(!title)return fail("Enter a title.");
   const link=fixUrl($("sl").value);
   if(!link)return fail(link===""?"Enter a link.":"That link is not valid.");
-  if(!isCustom&&!embedUrl({platform:platform.id,url:link}))return fail("Paste a valid "+platform.name+" link.");
-
-  if(!title)return fail("Enter what you are watching.");
+  const platform=detectPlatform(link);
+  if(!embedUrl({platform,url:link})&&!mediaKind(link)){
+    return fail(platform==="custom"?"Only https links can be opened here.":"This "+P(platform).name+" link can’t be played here.");
+  }
   if(privacy==="private"&&!code)return fail("Set a passcode for a private room.");
 
   const id=Date.now().toString(36)+Math.random().toString(36).slice(2,6);
   const room={
     id,
     title,
-    platform:platform.id,
-    site:isCustom?site:"",
+    platform,
+    site:"",
     url:link,
     privacy,
     code:privacy==="private"?code:"",
@@ -530,10 +524,6 @@ function embedUrl(r){
   return null;
 }
 
-function isDirectVideo(u){
-  return /\.(mp4|webm|ogg|m3u8)(\?.*)?$/i.test(u||"");
-}
-
 function noEmbed(r,msg){
   const box=$("player");box.textContent="";box.style.background=P(r.platform).color;
   const d=document.createElement("div");d.className="noembed";
@@ -661,7 +651,28 @@ async function showPlayer(r,isHost,opts){
   opts=opts||{};
   const box=$("player");box.textContent="";box.style.background="#000";
 
-  if(r.platform==="custom"&&isSafeUrl(r.url)&&isDirectVideo(r.url)){
+  const kind=r.platform==="custom"?mediaKind(r.url):null;
+
+  if(kind==="image"&&isSafeUrl(r.url)){
+    const img=document.createElement("img");
+    img.alt=r.title||"Image";img.referrerPolicy="no-referrer";
+    img.addEventListener("error",()=>noEmbed(r,"This image could not be loaded."));
+    img.src=r.url;
+    box.appendChild(img);
+    return;
+  }
+
+  if(kind==="audio"&&isSafeUrl(r.url)){
+    const a=document.createElement("audio");
+    a.controls=true;a.autoplay=true;a.preload="auto";
+    a.addEventListener("error",()=>noEmbed(r,"This audio could not be played."));
+    a.src=r.url;
+    box.appendChild(a);
+    startSync(videoAdapter(a),isHost);
+    return;
+  }
+
+  if(kind==="video"&&isSafeUrl(r.url)){
     const v=document.createElement("video");
     v.playsInline=true;v.controls=true;v.autoplay=true;
     box.appendChild(v);
