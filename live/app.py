@@ -1,0 +1,499 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import PlainTextResponse
+
+ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+
+PLATFORM_DOMAINS = {
+    "youtube": ("youtube.com", "youtu.be"),
+    "dailymotion": ("dailymotion.com", "dai.ly"),
+    "vimeo": ("vimeo.com",),
+    "twitch": ("twitch.tv",),
+    "kick": ("kick.com",),
+    "archive": ("archive.org",),
+    "drive": ("drive.google.com",),
+    "spotify": ("spotify.com",),
+    "custom": (),
+}
+EMOJIS = {"😂", "❤️", "👏", "🔥", "😮", "😡", "😢"}
+RTC_TYPES = {"hello", "offer", "answer", "ice", "bye", "sync", "syncreq"}
+
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+PEER_RE = re.compile(r"^[A-Za-z0-9_-]{6,80}$")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\ufeff]")
+BAD_URL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+
+MAX_ROOMS = 300
+MAX_ROOMS_PER_OWNER = 3
+MAX_MEMBERS = 50
+MAX_PEERS = 50000
+MAX_MSG = 65536
+EMPTY_TTL = 120
+IDLE_TIMEOUT = 90
+MAX_CODE_FAILS = 8
+
+
+@dataclass
+class Member:
+    name: str
+    host: bool
+    voice: bool = False
+    muted: bool = False
+
+
+@dataclass
+class Room:
+    id: str
+    title: str
+    platform: str
+    site: str
+    url: str
+    privacy: str
+    code: str
+    host: str
+    owner: str
+    created_at: int
+    members: dict = field(default_factory=dict)
+    kicked: set = field(default_factory=set)
+    empty_since: float = field(default_factory=time.time)
+
+
+class Conn:
+    __slots__ = ("ws", "peer_id", "room_id", "times", "last_chat")
+
+    def __init__(self, ws, peer_id):
+        self.ws = ws
+        self.peer_id = peer_id
+        self.room_id = None
+        self.times = deque()
+        self.last_chat = 0.0
+
+    def allow(self):
+        now = time.monotonic()
+        while self.times and now - self.times[0] > 5:
+            self.times.popleft()
+        self.times.append(now)
+        return len(self.times) <= 150
+
+
+rooms = {}
+conns = {}
+secrets = {}
+code_fails = {}
+
+
+def clean(value, limit):
+    if not isinstance(value, str):
+        return ""
+    return CTRL_RE.sub("", value).strip()[:limit]
+
+
+def valid_url(value, platform):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > 2000 or BAD_URL_RE.search(value):
+        return None
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not host:
+        return None
+    domains = PLATFORM_DOMAINS.get(platform, ())
+    if domains and not any(host == d or host.endswith("." + d) for d in domains):
+        return None
+    return value
+
+
+def view(room, full=False):
+    data = {
+        "id": room.id,
+        "title": room.title,
+        "platform": room.platform,
+        "site": room.site,
+        "privacy": room.privacy,
+        "host": room.host,
+        "owner": room.owner,
+        "createdAt": room.created_at,
+    }
+    if full or room.privacy == "public":
+        data["url"] = room.url
+    return data
+
+
+def rooms_payload():
+    ordered = sorted(rooms.values(), key=lambda r: r.created_at, reverse=True)
+    return {"type": "rooms", "rooms": [view(r) for r in ordered]}
+
+
+def peers_payload(room):
+    return {
+        "type": "peers",
+        "room_id": room.id,
+        "peers": [
+            {"id": pid, "name": m.name, "host": m.host, "voice": m.voice, "muted": m.muted}
+            for pid, m in room.members.items()
+        ],
+    }
+
+
+async def send(ws, obj):
+    try:
+        await ws.send_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
+    except Exception:
+        pass
+
+
+async def push(peer_id, obj):
+    conn = conns.get(peer_id)
+    if conn:
+        await send(conn.ws, obj)
+
+
+async def to_room(room, obj, skip=None):
+    await asyncio.gather(*(push(pid, obj) for pid in list(room.members) if pid != skip))
+
+
+async def to_all(obj):
+    await asyncio.gather(*(send(c.ws, obj) for c in list(conns.values())))
+
+
+def member_room(conn, m):
+    if not conn.room_id:
+        return None
+    room = rooms.get(conn.room_id)
+    if not room or conn.peer_id not in room.members:
+        return None
+    if str(m.get("room_id", "")) != room.id:
+        return None
+    return room
+
+
+async def remove_member(peer_id, room_id):
+    room = rooms.get(room_id)
+    conn = conns.get(peer_id)
+    if conn and conn.room_id == room_id:
+        conn.room_id = None
+    if not room or peer_id not in room.members:
+        return
+    del room.members[peer_id]
+    if room.members:
+        await to_room(room, peers_payload(room))
+    else:
+        room.empty_since = time.time()
+
+
+async def join_error(conn, room_id, reason):
+    await send(conn.ws, {"type": "join_error", "room_id": room_id, "reason": reason})
+
+
+def fails_ok(peer_id):
+    now = time.time()
+    recent = [t for t in code_fails.get(peer_id, []) if now - t < 60]
+    code_fails[peer_id] = recent
+    return len(recent) < MAX_CODE_FAILS
+
+
+async def handle_hello(ws, m):
+    peer_id = m.get("peer_id")
+    secret = m.get("secret")
+    if not (isinstance(peer_id, str) and PEER_RE.match(peer_id) and isinstance(secret, str) and 16 <= len(secret) <= 200):
+        await ws.close(code=1008)
+        return None
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    known = secrets.get(peer_id)
+    if known is None:
+        if len(secrets) >= MAX_PEERS:
+            await ws.close(code=1008)
+            return None
+        secrets[peer_id] = digest
+    elif not hmac.compare_digest(known, digest):
+        await send(ws, {"type": "error", "reason": "bad_secret"})
+        await ws.close(code=1008)
+        return None
+    conn = Conn(ws, peer_id)
+    old = conns.get(peer_id)
+    conns[peer_id] = conn
+    if old and old.ws is not ws:
+        if old.room_id:
+            await remove_member(peer_id, old.room_id)
+        try:
+            await old.ws.close(code=1000)
+        except Exception:
+            pass
+    await send(ws, rooms_payload())
+    return conn
+
+
+async def on_create(conn, m):
+    data = m.get("room")
+    if not isinstance(data, dict):
+        return
+    room_id = str(data.get("id", ""))
+    if not ID_RE.match(room_id) or room_id in rooms:
+        await send(conn.ws, {"type": "create_error", "room_id": room_id, "reason": "invalid_id"})
+        return
+    title = clean(data.get("title"), 80)
+    platform = data.get("platform")
+    privacy = data.get("privacy")
+    if not title or platform not in PLATFORM_DOMAINS or privacy not in ("public", "private"):
+        await send(conn.ws, {"type": "create_error", "room_id": room_id, "reason": "invalid_room"})
+        return
+    url = valid_url(data.get("url"), platform)
+    if not url:
+        await send(conn.ws, {"type": "create_error", "room_id": room_id, "reason": "invalid_url"})
+        return
+    code = clean(data.get("code"), 20) if privacy == "private" else ""
+    if privacy == "private" and not code:
+        await send(conn.ws, {"type": "create_error", "room_id": room_id, "reason": "code_required"})
+        return
+    owned = sum(1 for r in rooms.values() if r.owner == conn.peer_id)
+    if len(rooms) >= MAX_ROOMS or owned >= MAX_ROOMS_PER_OWNER:
+        await send(conn.ws, {"type": "create_error", "room_id": room_id, "reason": "limit"})
+        return
+    site = (clean(data.get("site"), 30) or "Custom") if platform == "custom" else ""
+    rooms[room_id] = Room(
+        id=room_id,
+        title=title,
+        platform=platform,
+        site=site,
+        url=url,
+        privacy=privacy,
+        code=code,
+        host=clean(data.get("host"), 24) or "Host",
+        owner=conn.peer_id,
+        created_at=int(time.time() * 1000),
+    )
+    await to_all(rooms_payload())
+
+
+async def on_join(conn, m):
+    room_id = str(m.get("room_id", ""))
+    room = rooms.get(room_id)
+    if not room:
+        await join_error(conn, room_id, "not_found")
+        return
+    peer_id = conn.peer_id
+    if peer_id in room.kicked:
+        await join_error(conn, room_id, "kicked")
+        return
+    is_owner = peer_id == room.owner
+    if room.privacy == "private" and not is_owner:
+        if not fails_ok(peer_id):
+            await join_error(conn, room_id, "too_many_attempts")
+            return
+        code = str(m.get("code", ""))[:50]
+        if not hmac.compare_digest(code.encode(), room.code.encode()):
+            code_fails.setdefault(peer_id, []).append(time.time())
+            await join_error(conn, room_id, "wrong_code")
+            return
+    if peer_id not in room.members and len(room.members) >= MAX_MEMBERS:
+        await join_error(conn, room_id, "full")
+        return
+    if conn.room_id and conn.room_id != room_id:
+        await remove_member(peer_id, conn.room_id)
+    prev = room.members.get(peer_id)
+    room.members[peer_id] = Member(
+        name=clean(m.get("name"), 24) or "Guest",
+        host=is_owner,
+        voice=prev.voice if prev else False,
+        muted=prev.muted if prev else False,
+    )
+    conn.room_id = room_id
+    await send(conn.ws, {"type": "joined", "room": view(room, True)})
+    await to_room(room, peers_payload(room))
+
+
+async def on_leave(conn, m):
+    room = member_room(conn, m)
+    if room:
+        await remove_member(conn.peer_id, room.id)
+
+
+async def on_delete(conn, m):
+    room = rooms.get(str(m.get("room_id", "")))
+    if not room or room.owner != conn.peer_id:
+        return
+    del rooms[room.id]
+    for pid in list(room.members):
+        c = conns.get(pid)
+        if c and c.room_id == room.id:
+            c.room_id = None
+    await to_all({"type": "room_deleted", "room_id": room.id})
+    await to_all(rooms_payload())
+
+
+async def on_kick(conn, m):
+    room = member_room(conn, m)
+    if not room or room.owner != conn.peer_id:
+        return
+    target = str(m.get("target_id", ""))
+    if target == room.owner or target not in room.members:
+        return
+    room.kicked.add(target)
+    await push(target, {"type": "kicked", "room_id": room.id})
+    await remove_member(target, room.id)
+
+
+async def on_chat(conn, m):
+    room = member_room(conn, m)
+    if not room:
+        return
+    now = time.monotonic()
+    if now - conn.last_chat < 0.4:
+        return
+    conn.last_chat = now
+    text = clean(m.get("text"), 300)
+    if not text:
+        return
+    member = room.members[conn.peer_id]
+    await to_room(room, {"type": "chat", "room_id": room.id, "from": conn.peer_id, "name": member.name, "text": text}, skip=conn.peer_id)
+
+
+async def on_react(conn, m):
+    room = member_room(conn, m)
+    emoji = m.get("e")
+    if not room or emoji not in EMOJIS:
+        return
+    await to_room(room, {"type": "react", "room_id": room.id, "from": conn.peer_id, "e": emoji}, skip=conn.peer_id)
+
+
+async def on_presence(conn, m):
+    room = member_room(conn, m)
+    if not room:
+        return
+    member = room.members[conn.peer_id]
+    if "voice" in m:
+        member.voice = bool(m["voice"])
+    if "muted" in m:
+        member.muted = bool(m["muted"])
+    await to_room(room, peers_payload(room))
+
+
+async def on_rtc(conn, m):
+    room = member_room(conn, m)
+    data = m.get("data")
+    if not room or not isinstance(data, dict) or data.get("t") not in RTC_TYPES:
+        return
+    if data["t"] == "sync" and conn.peer_id != room.owner:
+        return
+    payload = {"type": "rtc", "room_id": room.id, "from": conn.peer_id, "data": data}
+    target = m.get("to")
+    if target == "*":
+        await to_room(room, payload, skip=conn.peer_id)
+    elif isinstance(target, str) and target != conn.peer_id and target in room.members:
+        await push(target, payload)
+
+
+async def on_ping(conn, m):
+    return
+
+
+ACTIONS = {
+    "create": on_create,
+    "join_room": on_join,
+    "leave_room": on_leave,
+    "delete_room": on_delete,
+    "kick_member": on_kick,
+    "chat": on_chat,
+    "react": on_react,
+    "presence": on_presence,
+    "rtc": on_rtc,
+    "ping": on_ping,
+}
+
+
+async def cleanup(conn):
+    if conns.get(conn.peer_id) is not conn:
+        return
+    del conns[conn.peer_id]
+    if conn.room_id:
+        await remove_member(conn.peer_id, conn.room_id)
+
+
+async def janitor():
+    while True:
+        await asyncio.sleep(15)
+        now = time.time()
+        dead = [r.id for r in rooms.values() if not r.members and now - r.empty_since > EMPTY_TTL]
+        for room_id in dead:
+            rooms.pop(room_id, None)
+        for pid in list(code_fails):
+            code_fails[pid] = [t for t in code_fails[pid] if now - t < 60]
+            if not code_fails[pid]:
+                del code_fails[pid]
+        if dead:
+            await to_all(rooms_payload())
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(janitor())
+    yield
+    task.cancel()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+@app.api_route("/health", methods=["GET", "HEAD"])
+async def health():
+    return PlainTextResponse("ok")
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    if ALLOWED_ORIGINS:
+        origin = (ws.headers.get("origin") or "").rstrip("/")
+        if origin not in ALLOWED_ORIGINS:
+            await ws.close(code=1008)
+            return
+    await ws.accept()
+    conn = None
+    try:
+        while True:
+            raw = await asyncio.wait_for(ws.receive_text(), timeout=IDLE_TIMEOUT)
+            if len(raw) > MAX_MSG:
+                await ws.close(code=1009)
+                break
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(m, dict):
+                continue
+            action = m.get("action")
+            if conn is None:
+                if action != "hello":
+                    continue
+                conn = await handle_hello(ws, m)
+                if conn is None:
+                    break
+                continue
+            if not conn.allow():
+                await ws.close(code=1008)
+                break
+            handler = ACTIONS.get(action)
+            if handler:
+                await handler(conn, m)
+    except (WebSocketDisconnect, asyncio.TimeoutError):
+        pass
+    except Exception:
+        pass
+    finally:
+        if conn:
+            await cleanup(conn)
