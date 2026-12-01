@@ -2,21 +2,23 @@ import asyncio
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
-import os
 import re
+import socket
 import time
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from urllib.error import HTTPError
 from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 
-ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+ALLOWED_ORIGINS = []
 
 PLATFORM_DOMAINS = {
     "youtube": ("youtube.com", "youtu.be"),
@@ -27,6 +29,8 @@ PLATFORM_DOMAINS = {
     "archive": ("archive.org",),
     "drive": ("drive.google.com",),
     "spotify": ("spotify.com",),
+    "facebook": ("facebook.com", "fb.watch", "fb.com"),
+    "instagram": ("instagram.com", "instagr.am"),
     "custom": (),
 }
 EMOJIS = {"😂", "❤️", "👏", "🔥", "😮", "😡", "😢"}
@@ -55,6 +59,8 @@ MAX_PEERS = 50000
 MAX_MSG = 65536
 EMPTY_TTL = 120
 IDLE_TIMEOUT = 90
+HELLO_TIMEOUT = 10
+SEND_TIMEOUT = 5
 MAX_CODE_FAILS = 8
 
 
@@ -164,11 +170,19 @@ def peers_payload(room):
     }
 
 
-async def send(ws, obj):
+def dumps(obj):
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+
+
+async def send_raw(ws, text):
     try:
-        await ws.send_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
+        await asyncio.wait_for(ws.send_text(text), SEND_TIMEOUT)
     except Exception:
         pass
+
+
+async def send(ws, obj):
+    await send_raw(ws, dumps(obj))
 
 
 async def push(peer_id, obj):
@@ -178,11 +192,17 @@ async def push(peer_id, obj):
 
 
 async def to_room(room, obj, skip=None):
-    await asyncio.gather(*(push(pid, obj) for pid in list(room.members) if pid != skip))
+    text = dumps(obj)
+    targets = [conns[pid] for pid in list(room.members) if pid != skip and pid in conns]
+    if targets:
+        await asyncio.gather(*(send_raw(c.ws, text) for c in targets))
 
 
 async def to_all(obj):
-    await asyncio.gather(*(send(c.ws, obj) for c in list(conns.values())))
+    text = dumps(obj)
+    targets = list(conns.values())
+    if targets:
+        await asyncio.gather(*(send_raw(c.ws, text) for c in targets))
 
 
 def member_room(conn, m):
@@ -357,11 +377,12 @@ async def on_delete(conn, m):
     if not room or room.owner != conn.peer_id:
         return
     del rooms[room.id]
-    for pid in list(room.members):
+    members = list(room.members)
+    await to_room(room, {"type": "room_deleted", "room_id": room.id})
+    for pid in members:
         c = conns.get(pid)
         if c and c.room_id == room.id:
             c.room_id = None
-    await to_all({"type": "room_deleted", "room_id": room.id})
     await to_all(rooms_payload())
 
 
@@ -492,10 +513,53 @@ async def health():
     return PlainTextResponse("ok")
 
 
+def is_public_host(host):
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError):
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            return False
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped:
+            ip = mapped
+        if not ip.is_global:
+            return False
+    return True
+
+
+def is_public_url(u):
+    try:
+        p = urlparse(u)
+        if p.port not in (None, 80, 443):
+            return False
+        return is_public_host(p.hostname)
+    except ValueError:
+        return False
+
+
+class SafeRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not valid_url(newurl, "custom") or not is_public_url(newurl):
+            raise HTTPError(newurl, code, "blocked redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+opener = build_opener(SafeRedirect)
+extract_sem = asyncio.Semaphore(4)
+
+
 def _extract_embed_or_stream(target: str):
+    if not is_public_url(target):
+        return None
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     req = Request(target, headers={"User-Agent": ua, "Accept": "text/html,application/xhtml+xml,*/*"})
-    with urlopen(req, timeout=12) as res:
+    with opener.open(req, timeout=12) as res:
         base_url = res.geturl()
         ctype = (res.headers.get("Content-Type") or "").lower()
         if ctype.startswith(("video/", "audio/")) or "mpegurl" in ctype:
@@ -519,7 +583,8 @@ async def extract_media(url: str = Query(..., max_length=2000)):
     if not target:
         raise HTTPException(status_code=400, detail="invalid_url")
     try:
-        found = await asyncio.to_thread(_extract_embed_or_stream, target)
+        async with extract_sem:
+            found = await asyncio.wait_for(asyncio.to_thread(_extract_embed_or_stream, target), 15)
     except Exception:
         return {"url": target, "kind": "fallback"}
     return found or {"url": target, "kind": "fallback"}
@@ -536,7 +601,8 @@ async def ws_endpoint(ws: WebSocket):
     conn = None
     try:
         while True:
-            raw = await asyncio.wait_for(ws.receive_text(), timeout=IDLE_TIMEOUT)
+            timeout = IDLE_TIMEOUT if conn else HELLO_TIMEOUT
+            raw = await asyncio.wait_for(ws.receive_text(), timeout=timeout)
             if len(raw) > MAX_MSG:
                 await ws.close(code=1009)
                 break
