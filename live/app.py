@@ -8,9 +8,11 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+import httpx
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 
 ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
@@ -33,6 +35,7 @@ ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 PEER_RE = re.compile(r"^[A-Za-z0-9_-]{6,80}$")
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\ufeff]")
 BAD_URL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+HREF_RE = re.compile(r'href=["\']([^"\']+/verified/[^"\']+)["\']', re.I)
 
 MAX_ROOMS = 300
 MAX_ROOMS_PER_OWNER = 3
@@ -448,6 +451,13 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan)
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS or ["*"],
+    allow_methods=["GET", "HEAD", "OPTIONS"],
+    allow_headers=["*"],
+)
+
 
 @app.api_route("/", methods=["GET", "HEAD"])
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -455,45 +465,35 @@ async def health():
     return PlainTextResponse("ok")
 
 
-@app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket):
-    if ALLOWED_ORIGINS:
-        origin = (ws.headers.get("origin") or "").rstrip("/")
-        if origin not in ALLOWED_ORIGINS:
-            await ws.close(code=1008)
-            return
-    await ws.accept()
-    conn = None
-    try:
-        while True:
-            raw = await asyncio.wait_for(ws.receive_text(), timeout=IDLE_TIMEOUT)
-            if len(raw) > MAX_MSG:
-                await ws.close(code=1009)
-                break
+@app.get("/resolve")
+async def resolve_stream(url: str = Query(..., max_length=2000)):
+    target = valid_url(url, "custom")
+    if not target:
+        raise HTTPException(status_code=400, detail="invalid_url")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer": target,
+    }
+    async with httpx.AsyncClient(follow_redirects=True, timeout=12.0) as client:
+        try:
+            res = await client.get(target, headers=headers)
+            res.raise_for_status()
+        except Exception:
+            raise HTTPException(status_code=502, detail="fetch_failed")
+
+        candidates = list(dict.fromkeys(urljoin(str(res.url), m) for m in HREF_RE.findall(res.text)))
+        for link in candidates:
             try:
-                m = json.loads(raw)
-            except ValueError:
+                head = await client.head(link, headers={"User-Agent": headers["User-Agent"], "Referer": str(res.url)})
+                ctype = head.headers.get("content-type", "").lower()
+                final_url = str(head.url)
+                if head.status_code in (200, 206) and (
+                    ctype.startswith("video/")
+                    or "octet-stream" in ctype
+                    or re.search(r"\.(mp4|m4v|webm|mkv|m3u8)(\?|$)", final_url, re.I)
+                ):
+                    return {"url": final_url, "content_type": ctype}
+            except Exception:
                 continue
-            if not isinstance(m, dict):
-                continue
-            action = m.get("action")
-            if conn is None:
-                if action != "hello":
-                    continue
-                conn = await handle_hello(ws, m)
-                if conn is None:
-                    break
-                continue
-            if not conn.allow():
-                await ws.close(code=1008)
-                break
-            handler = ACTIONS.get(action)
-            if handler:
-                await handler(conn, m)
-    except (WebSocketDisconnect, asyncio.TimeoutError):
-        pass
-    except Exception:
-        pass
-    finally:
-        if conn:
-            await cleanup(conn)
+
+    raise HTTPException(status_code=404, detail="no_working_stream")
