@@ -1539,7 +1539,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     try { path = new URL(u).pathname; } catch (e) { return null; }
     if (/\.(jpe?g|png|gif|webp|avif|bmp)$/i.test(path)) return "image";
     if (/\.(mp3|wav|m4a|aac|flac|oga|opus)$/i.test(path)) return "audio";
-    if (/\.(mp4|m4v|webm|ogg|mov|m3u8)$/i.test(path)) return "video";
+    if (/\.(mp4|m4v|webm|ogg|mov|m3u8|mkv)$/i.test(path)) return "video";
     return null;
   }
 
@@ -1560,6 +1560,14 @@ const BACKEND_URL = "{{ page.backend_url }}";
     if (!u) return "";
     if (!/^https?:\/\//i.test(u)) u = "https://" + u;
     try { new URL(u); return u; } catch (e) { return null; }
+  }
+
+  async function resolveLinkIfNeeded(u) {
+    if (!/\.html(\?.*)?$/i.test(u)) return u;
+    const res = await fetch(BACKEND_URL + "/resolve?url=" + encodeURIComponent(u));
+    const data = await res.json();
+    if (!res.ok || !data.url) throw new Error("resolve_failed");
+    return data.url;
   }
 
   function extractPlayableUrl(text) {
@@ -1666,20 +1674,34 @@ const BACKEND_URL = "{{ page.backend_url }}";
   }));
 
   $("sCancel").addEventListener("click", closeAll);
-  $("sGo").addEventListener("click", () => {
+  $("sGo").addEventListener("click", async () => {
     myName = resolveNickname();
     const title = $("st").value.trim();
     const code = $("sc").value.trim();
     const fail = m => { $("serr").textContent = m; };
 
     if (!title) return fail("Enter a title.");
-    const link = fixUrl($("sl").value);
+    let link = fixUrl($("sl").value);
     if (!link) return fail(link === "" ? "Enter a link." : "That link is not valid.");
+    if (privacy === "private" && !code) return fail("Set a passcode for a private room.");
+
+    if (/\.html(\?.*)?$/i.test(link)) {
+      $("sGo").disabled = true;
+      $("serr").textContent = "Finding stream...";
+      try {
+        link = await resolveLinkIfNeeded(link);
+      } catch (e) {
+        $("sGo").disabled = false;
+        return fail("Could not find a playable video link on this page.");
+      }
+      $("sGo").disabled = false;
+      $("serr").textContent = "";
+    }
+
     const platform = detectPlatform(link);
     if (!embedUrl({ platform, url: link }) && !mediaKind(link)) {
       return fail(platform === "custom" ? "Only https links can be opened here." : "This " + P(platform).name + " link can’t be played here.");
     }
-    if (privacy === "private" && !code) return fail("Set a passcode for a private room.");
 
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const room = {
@@ -1858,8 +1880,16 @@ const BACKEND_URL = "{{ page.backend_url }}";
     await showPlayer(cur, isHost, {});
   }
 
-  async function switchRoomStream(newUrl) {
+  async function switchRoomStream(rawUrl) {
     if (!cur || !canDelete(cur)) return;
+    let newUrl = rawUrl;
+    if (/\.html(\?.*)?$/i.test(newUrl)) {
+      try {
+        newUrl = await resolveLinkIfNeeded(newUrl);
+      } catch (e) {
+        return;
+      }
+    }
     const platform = detectPlatform(newUrl);
     await applyRoomMedia(newUrl, platform, true);
     sendRtc("*", { t: "change_media", url: newUrl, platform });
@@ -2257,6 +2287,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
       v.playsInline = true;
       v.controls = true;
       v.autoplay = true;
+      v.referrerPolicy = "no-referrer";
       box.appendChild(v);
       const ok = await attachVideo(v, r.url, r);
       if (!ok) { noEmbed(r, "This video format is not supported in your browser."); return; }
