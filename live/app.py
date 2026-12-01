@@ -11,7 +11,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from urllib.error import HTTPError
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -574,6 +574,13 @@ def _extract_embed_or_stream(target: str):
             resolved = urljoin(base_url, candidate)
             if resolved.startswith("https://") and resolved != base_url:
                 return {"url": resolved, "kind": "extracted"}
+    if base_url != target and base_url.startswith("https://"):
+        bp = urlparse(base_url)
+        if bp.hostname and bp.hostname.endswith("facebook.com") and bp.path.startswith("/login"):
+            nxt = parse_qs(bp.query).get("next", [None])[0]
+            if nxt and nxt.startswith("https://") and valid_url(nxt, "custom") and is_public_url(nxt):
+                return {"url": nxt, "kind": "redirect"}
+        return {"url": base_url, "kind": "redirect"}
     return None
 
 
