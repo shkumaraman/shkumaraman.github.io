@@ -9,8 +9,8 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlparse
+from urllib.request import Request, urlopen
 
-import httpx
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
@@ -29,7 +29,7 @@ PLATFORM_DOMAINS = {
     "custom": (),
 }
 EMOJIS = {"😂", "❤️", "👏", "🔥", "😮", "😡", "😢"}
-RTC_TYPES = {"hello", "offer", "answer", "ice", "bye", "sync", "syncreq"}
+RTC_TYPES = {"hello", "offer", "answer", "ice", "bye", "sync", "syncreq", "change_media"}
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 PEER_RE = re.compile(r"^[A-Za-z0-9_-]{6,80}$")
@@ -283,6 +283,21 @@ async def on_create(conn, m):
     await to_all(rooms_payload())
 
 
+async def on_update(conn, m):
+    room = member_room(conn, m)
+    if not room or conn.peer_id != room.owner:
+        return
+    platform = m.get("platform")
+    if platform not in PLATFORM_DOMAINS:
+        return
+    url = valid_url(m.get("url"), platform)
+    if not url:
+        return
+    room.url = url
+    room.platform = platform
+    await to_all(rooms_payload())
+
+
 async def on_join(conn, m):
     room_id = str(m.get("room_id", ""))
     room = rooms.get(room_id)
@@ -391,7 +406,7 @@ async def on_rtc(conn, m):
     data = m.get("data")
     if not room or not isinstance(data, dict) or data.get("t") not in RTC_TYPES:
         return
-    if data["t"] == "sync" and conn.peer_id != room.owner:
+    if data["t"] in ("sync", "change_media") and conn.peer_id != room.owner:
         return
     payload = {"type": "rtc", "room_id": room.id, "from": conn.peer_id, "data": data}
     target = m.get("to")
@@ -407,6 +422,7 @@ async def on_ping(conn, m):
 
 ACTIONS = {
     "create": on_create,
+    "update_room": on_update,
     "join_room": on_join,
     "leave_room": on_leave,
     "delete_room": on_delete,
@@ -465,35 +481,84 @@ async def health():
     return PlainTextResponse("ok")
 
 
-@app.get("/resolve")
-async def resolve_stream(url: str = Query(..., max_length=2000)):
-    target = valid_url(url, "custom")
-    if not target:
-        raise HTTPException(status_code=400, detail="invalid_url")
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Referer": target,
-    }
-    async with httpx.AsyncClient(follow_redirects=True, timeout=12.0) as client:
-        try:
-            res = await client.get(target, headers=headers)
-            res.raise_for_status()
-        except Exception:
-            raise HTTPException(status_code=502, detail="fetch_failed")
+def _fetch_stream(target: str):
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    req = Request(target, headers={"User-Agent": ua, "Referer": target})
+    with urlopen(req, timeout=12) as res:
+        base_url = res.geturl()
+        html = res.read().decode("utf-8", errors="ignore")
 
-        candidates = list(dict.fromkeys(urljoin(str(res.url), m) for m in HREF_RE.findall(res.text)))
-        for link in candidates:
-            try:
-                head = await client.head(link, headers={"User-Agent": headers["User-Agent"], "Referer": str(res.url)})
-                ctype = head.headers.get("content-type", "").lower()
-                final_url = str(head.url)
-                if head.status_code in (200, 206) and (
+    candidates = list(dict.fromkeys(urljoin(base_url, m) for m in HREF_RE.findall(html)))
+    for link in candidates:
+        try:
+            sreq = Request(link, headers={"User-Agent": ua, "Referer": base_url, "Range": "bytes=0-1"})
+            with urlopen(sreq, timeout=10) as sres:
+                ctype = (sres.headers.get("Content-Type") or "").lower()
+                final_url = sres.geturl()
+                if sres.status in (200, 206) and (
                     ctype.startswith("video/")
                     or "octet-stream" in ctype
                     or re.search(r"\.(mp4|m4v|webm|mkv|m3u8)(\?|$)", final_url, re.I)
                 ):
                     return {"url": final_url, "content_type": ctype}
-            except Exception:
-                continue
+        except Exception:
+            continue
+    return None
 
-    raise HTTPException(status_code=404, detail="no_working_stream")
+
+@app.get("/resolve")
+async def resolve_stream(url: str = Query(..., max_length=2000)):
+    target = valid_url(url, "custom")
+    if not target:
+        raise HTTPException(status_code=400, detail="invalid_url")
+    try:
+        result = await asyncio.to_thread(_fetch_stream, target)
+    except Exception:
+        raise HTTPException(status_code=502, detail="fetch_failed")
+    if not result:
+        raise HTTPException(status_code=404, detail="no_working_stream")
+    return result
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    if ALLOWED_ORIGINS:
+        origin = (ws.headers.get("origin") or "").rstrip("/")
+        if origin not in ALLOWED_ORIGINS:
+            await ws.close(code=1008)
+            return
+    await ws.accept()
+    conn = None
+    try:
+        while True:
+            raw = await asyncio.wait_for(ws.receive_text(), timeout=IDLE_TIMEOUT)
+            if len(raw) > MAX_MSG:
+                await ws.close(code=1009)
+                break
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(m, dict):
+                continue
+            action = m.get("action")
+            if conn is None:
+                if action != "hello":
+                    continue
+                conn = await handle_hello(ws, m)
+                if conn is None:
+                    break
+                continue
+            if not conn.allow():
+                await ws.close(code=1008)
+                break
+            handler = ACTIONS.get(action)
+            if handler:
+                await handler(conn, m)
+    except (WebSocketDisconnect, asyncio.TimeoutError):
+        pass
+    except Exception:
+        pass
+    finally:
+        if conn:
+            await cleanup(conn)
