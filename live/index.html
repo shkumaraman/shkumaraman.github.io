@@ -1375,7 +1375,7 @@ h2.sec {
         <div class="faq-item">
           <details>
             <summary>Which links can I watch together?</summary>
-            <div class="faq-answer">YouTube, Vimeo, Twitch, Kick, Dailymotion, Archive, Google Drive and Spotify links work, along with direct mp4, webm and m3u8 videos, MP3 audio, GIFs and images.</div>
+            <div class="faq-answer">YouTube, Vimeo, Twitch, Kick, Dailymotion, Facebook, Archive, Google Drive and Spotify links work, along with direct mp4, webm and m3u8 videos, MP3 audio, GIFs and images.</div>
           </details>
         </div>
 
@@ -1453,7 +1453,7 @@ h2.sec {
       <label for="st">Title</label><input id="st" type="text" maxlength="80" placeholder="e.g. Movie Night" autocomplete="off">
       <label for="sl">Link</label>
       <input id="sl" type="text" inputmode="url" placeholder="https://..." autocomplete="off">
-      <div class="hint">YouTube, Vimeo, Twitch, mp4, m3u8, MP3, GIF or image link</div>
+      <div class="hint">YouTube, Vimeo, Twitch, Facebook, mp4, m3u8, MP3, GIF or image link</div>
       <label>Room type</label>
       <div class="seg" id="privSeg"><button class="chip on" data-v="public" type="button">Public</button><button class="chip" data-v="private" type="button">Private (passcode)</button></div>
       <div id="codeBox" style="display:none"><label for="sc">Passcode</label><input id="sc" type="text" maxlength="20" placeholder="Share it with friends" autocomplete="off"></div>
@@ -1501,6 +1501,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     { id: "archive", name: "Archive", url: "https://archive.org", cls: "ar", color: "#334155", ph: "Paste Archive.org item link" },
     { id: "drive", name: "Google Drive", url: "https://drive.google.com", cls: "gd", color: "#1a73e8", ph: "Paste public Google Drive video link" },
     { id: "spotify", name: "Spotify", url: "https://open.spotify.com", cls: "sp", color: "#1db954", ph: "Paste Spotify track/playlist link" },
+    { id: "facebook", name: "Facebook", url: "https://www.facebook.com", cls: "fb", color: "#1877f2", ph: "Paste Facebook video or reel link" },
     { id: "custom", name: "Custom URL (.mp4 / .m3u8 / Site)", url: "", cls: "cu", color: "#555", ph: "https://..." }
   ];
 
@@ -1514,7 +1515,8 @@ const BACKEND_URL = "{{ page.backend_url }}";
     kick: ["kick.com"],
     archive: ["archive.org"],
     drive: ["drive.google.com"],
-    spotify: ["spotify.com"]
+    spotify: ["spotify.com"],
+    facebook: ["facebook.com", "fb.watch", "fb.com"]
   };
 
   const shuffleOrder = {};
@@ -2082,6 +2084,10 @@ const BACKEND_URL = "{{ page.backend_url }}";
       const m = u.match(/open\.spotify\.com\/(track|album|playlist|episode|show)\/([a-zA-Z0-9]+)/i);
       return m ? "https://open.spotify.com/embed/" + m[1] + "/" + m[2] : null;
     }
+    if (r.platform === "facebook") {
+      if (!/^https?:\/\//i.test(u)) return null;
+      return "https://www.facebook.com/plugins/video.php?href=" + encodeURIComponent(u) + "&show_text=false";
+    }
     if (r.platform === "custom") {
       if (!/^https:\/\//i.test(u)) return null;
       try {
@@ -2300,6 +2306,9 @@ const BACKEND_URL = "{{ page.backend_url }}";
     const src = embedUrl(r);
     if (!src) { noEmbed(r, pname(r) + " does not allow playing inside other pages."); return; }
     const f = document.createElement("iframe");
+    if (r.platform === "custom") {
+      f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-presentation allow-popups allow-forms");
+    }
     f.src = src;
     f.allow = "autoplay; fullscreen; picture-in-picture; encrypted-media";
     f.allowFullscreen = true;
@@ -2465,10 +2474,11 @@ const BACKEND_URL = "{{ page.backend_url }}";
     if (local) return;
     try { local = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
     catch (e) { local = new MediaStream(); }
-    muted = false;
+    muted = true;
+    local.getAudioTracks().forEach(t => { t.enabled = false; });
     micUi();
     if (cur) {
-      send({ action: "presence", room_id: cur.id, voice: local.getAudioTracks().length > 0, muted: false });
+      send({ action: "presence", room_id: cur.id, voice: local.getAudioTracks().length > 0, muted: true });
       send({ action: "rtc", room_id: cur.id, to: "*", data: { t: "hello" } });
     }
   }
