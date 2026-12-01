@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -35,7 +36,17 @@ ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 PEER_RE = re.compile(r"^[A-Za-z0-9_-]{6,80}$")
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\ufeff]")
 BAD_URL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
-HREF_RE = re.compile(r'href=["\']([^"\']+/verified/[^"\']+)["\']', re.I)
+
+META_VIDEO_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:video(?::url|:secure_url)?|twitter:player)["\'][^>]+content=["\']([^"\']+)["\']',
+    re.I,
+)
+META_VIDEO_REV_RE = re.compile(
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:video(?::url|:secure_url)?|twitter:player)["\']',
+    re.I,
+)
+IFRAME_SRC_RE = re.compile(r'<iframe[^>]+src=["\']([^"\']+)["\']', re.I)
+DIRECT_MEDIA_RE = re.compile(r'["\'](https?://[^"\'\s<>]+\.(?:mp4|m3u8|webm)(?:\?[^"\'\s<>]*)?)["\']', re.I)
 
 MAX_ROOMS = 300
 MAX_ROOMS_PER_OWNER = 3
@@ -481,43 +492,37 @@ async def health():
     return PlainTextResponse("ok")
 
 
-def _fetch_stream(target: str):
+def _extract_embed_or_stream(target: str):
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    req = Request(target, headers={"User-Agent": ua, "Referer": target})
+    req = Request(target, headers={"User-Agent": ua, "Accept": "text/html,application/xhtml+xml,*/*"})
     with urlopen(req, timeout=12) as res:
         base_url = res.geturl()
-        html = res.read().decode("utf-8", errors="ignore")
+        ctype = (res.headers.get("Content-Type") or "").lower()
+        if ctype.startswith(("video/", "audio/")) or "mpegurl" in ctype:
+            return {"url": base_url, "kind": "direct"}
+        raw = res.read(400000).decode("utf-8", errors="ignore")
 
-    candidates = list(dict.fromkeys(urljoin(base_url, m) for m in HREF_RE.findall(html)))
-    for link in candidates:
-        try:
-            sreq = Request(link, headers={"User-Agent": ua, "Referer": base_url, "Range": "bytes=0-1"})
-            with urlopen(sreq, timeout=10) as sres:
-                ctype = (sres.headers.get("Content-Type") or "").lower()
-                final_url = sres.geturl()
-                if sres.status in (200, 206) and (
-                    ctype.startswith("video/")
-                    or "octet-stream" in ctype
-                    or re.search(r"\.(mp4|m4v|webm|mkv|m3u8)(\?|$)", final_url, re.I)
-                ):
-                    return {"url": final_url, "content_type": ctype}
-        except Exception:
-            continue
+    for pattern in (DIRECT_MEDIA_RE, META_VIDEO_RE, META_VIDEO_REV_RE, IFRAME_SRC_RE):
+        for match in pattern.findall(raw):
+            candidate = html.unescape(match).strip()
+            if not candidate or candidate.startswith(("javascript:", "data:", "about:")):
+                continue
+            resolved = urljoin(base_url, candidate)
+            if resolved.startswith("https://") and resolved != base_url:
+                return {"url": resolved, "kind": "extracted"}
     return None
 
 
-@app.get("/resolve")
-async def resolve_stream(url: str = Query(..., max_length=2000)):
+@app.get("/extract")
+async def extract_media(url: str = Query(..., max_length=2000)):
     target = valid_url(url, "custom")
     if not target:
         raise HTTPException(status_code=400, detail="invalid_url")
     try:
-        result = await asyncio.to_thread(_fetch_stream, target)
+        found = await asyncio.to_thread(_extract_embed_or_stream, target)
     except Exception:
-        raise HTTPException(status_code=502, detail="fetch_failed")
-    if not result:
-        raise HTTPException(status_code=404, detail="no_working_stream")
-    return result
+        return {"url": target, "kind": "fallback"}
+    return found or {"url": target, "kind": "fallback"}
 
 
 @app.websocket("/ws")
