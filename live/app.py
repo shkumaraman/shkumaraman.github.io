@@ -4,6 +4,7 @@ import hmac
 import html
 import ipaddress
 import json
+import logging
 import re
 import socket
 import time
@@ -17,6 +18,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
+
+logger = logging.getLogger("watchparty")
 
 ALLOWED_ORIGINS = []
 
@@ -37,7 +40,7 @@ RTC_TYPES = {"hello", "offer", "answer", "ice", "bye", "sync", "syncreq", "chang
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 PEER_RE = re.compile(r"^[A-Za-z0-9_-]{6,80}$")
-CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\ufeff]")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
 BAD_URL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
 META_VIDEO_RE = re.compile(
@@ -61,6 +64,10 @@ IDLE_TIMEOUT = 90
 HELLO_TIMEOUT = 10
 SEND_TIMEOUT = 5
 MAX_CODE_FAILS = 8
+MAX_ROOM_CODE_FAILS = 20
+RATE_WINDOW = 5
+RATE_LIMIT = 100
+RTC_RATE_LIMIT = 500
 
 
 @dataclass
@@ -89,27 +96,31 @@ class Room:
 
 
 class Conn:
-    __slots__ = ("ws", "peer_id", "room_id", "times", "last_chat")
+    __slots__ = ("ws", "peer_id", "room_id", "times", "rtc_times", "last_chat")
 
     def __init__(self, ws, peer_id):
         self.ws = ws
         self.peer_id = peer_id
         self.room_id = None
         self.times = deque()
+        self.rtc_times = deque()
         self.last_chat = 0.0
 
-    def allow(self):
+    def allow(self, is_rtc):
         now = time.monotonic()
-        while self.times and now - self.times[0] > 5:
-            self.times.popleft()
-        self.times.append(now)
-        return len(self.times) <= 150
+        bucket = self.rtc_times if is_rtc else self.times
+        limit = RTC_RATE_LIMIT if is_rtc else RATE_LIMIT
+        while bucket and now - bucket[0] > RATE_WINDOW:
+            bucket.popleft()
+        bucket.append(now)
+        return len(bucket) <= limit
 
 
 rooms = {}
 conns = {}
 secrets = {}
 code_fails = {}
+room_fails = {}
 
 
 def clean(value, limit):
@@ -240,6 +251,13 @@ def fails_ok(peer_id):
     return len(recent) < MAX_CODE_FAILS
 
 
+def room_fails_ok(room_id):
+    now = time.time()
+    recent = [t for t in room_fails.get(room_id, []) if now - t < 60]
+    room_fails[room_id] = recent
+    return len(recent) < MAX_ROOM_CODE_FAILS
+
+
 async def handle_hello(ws, m):
     peer_id = m.get("peer_id")
     secret = m.get("secret")
@@ -340,12 +358,14 @@ async def on_join(conn, m):
         return
     is_owner = peer_id == room.owner
     if room.privacy == "private" and not is_owner:
-        if not fails_ok(peer_id):
+        if not fails_ok(peer_id) or not room_fails_ok(room_id):
             await join_error(conn, room_id, "too_many_attempts")
             return
         code = str(m.get("code", ""))[:50]
         if not hmac.compare_digest(code.encode(), room.code.encode()):
-            code_fails.setdefault(peer_id, []).append(time.time())
+            now = time.time()
+            code_fails.setdefault(peer_id, []).append(now)
+            room_fails.setdefault(room_id, []).append(now)
             await join_error(conn, room_id, "wrong_code")
             return
     if peer_id not in room.members and len(room.members) >= MAX_MEMBERS:
@@ -376,6 +396,7 @@ async def on_delete(conn, m):
     if not room or room.owner != conn.peer_id:
         return
     del rooms[room.id]
+    room_fails.pop(room.id, None)
     members = list(room.members)
     await to_room(room, {"type": "room_deleted", "room_id": room.id})
     for pid in members:
@@ -477,16 +498,26 @@ async def cleanup(conn):
 async def janitor():
     while True:
         await asyncio.sleep(15)
-        now = time.time()
-        dead = [r.id for r in rooms.values() if not r.members and now - r.empty_since > EMPTY_TTL]
-        for room_id in dead:
-            rooms.pop(room_id, None)
-        for pid in list(code_fails):
-            code_fails[pid] = [t for t in code_fails[pid] if now - t < 60]
-            if not code_fails[pid]:
-                del code_fails[pid]
-        if dead:
-            await to_all(rooms_payload())
+        try:
+            now = time.time()
+            dead = [r.id for r in rooms.values() if not r.members and now - r.empty_since > EMPTY_TTL]
+            for room_id in dead:
+                rooms.pop(room_id, None)
+            for pid in list(code_fails):
+                code_fails[pid] = [t for t in code_fails[pid] if now - t < 60]
+                if not code_fails[pid]:
+                    del code_fails[pid]
+            for rid in list(room_fails):
+                if rid not in rooms:
+                    del room_fails[rid]
+                    continue
+                room_fails[rid] = [t for t in room_fails[rid] if now - t < 60]
+                if not room_fails[rid]:
+                    del room_fails[rid]
+            if dead:
+                await to_all(rooms_payload())
+        except Exception:
+            logger.exception("janitor error")
 
 
 @asynccontextmanager
@@ -619,7 +650,7 @@ async def ws_endpoint(ws: WebSocket):
                 if conn is None:
                     break
                 continue
-            if not conn.allow():
+            if not conn.allow(action == "rtc"):
                 await ws.close(code=1008)
                 break
             handler = ACTIONS.get(action)
@@ -628,7 +659,7 @@ async def ws_endpoint(ws: WebSocket):
     except (WebSocketDisconnect, asyncio.TimeoutError):
         pass
     except Exception:
-        pass
+        logger.exception("ws handler error")
     finally:
         if conn:
             await cleanup(conn)
