@@ -190,6 +190,7 @@ h2.sec{font-size:16px;font-weight:700;margin:22px 0 12px;color:var(--dark-text)}
 .keyword-bubble{background:var(--dark-input-bg);border-radius:20px;padding:7px 15px;font-size:13px;color:var(--dark-text-muted);border:0.5px solid var(--dark-border2);margin-bottom:5px;display:inline-block}
 .light-mode .keyword-bubble{background:var(--light-input-bg);border-color:var(--light-border2);color:var(--light-text-muted)}
 @media (max-width:600px){.header-right{gap:5px}.player{width:100%;margin:0 0 8px;border-radius:0}.msg{max-width:85%}}
+@media (max-height:520px){.player{max-height:32vh;aspect-ratio:auto}.emoji{display:none}}
 @media (min-width:769px){.chat-controls-wrapper{border-radius:0 0 12px 12px;border-left:0.5px solid var(--dark-border);border-right:0.5px solid var(--dark-border)}}
 </style>
 
@@ -439,7 +440,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     let path = "";
     try { path = new URL(u).pathname; } catch (e) { return null; }
     if (/\.(jpe?g|png|gif|webp|avif|bmp)$/i.test(path)) return "image";
-    if (/\.(mp3|wav|m4a|aac|flac|oga|ogg|opus)$/i.test(path)) return "audio";
+    if (/\.(mp3|wav|m4a|aac|flac|oga|opus)$/i.test(path)) return "audio";
     if (/\.(mp4|m4v|webm|ogv|mov|m3u8|mkv)$/i.test(path)) return "video";
     return null;
   }
@@ -491,8 +492,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
       const fixed = fixUrl(cleaned);
       if (!fixed) continue;
       const platform = detectPlatform(fixed);
-      if (mediaKind(fixed)) return fixed;
-      if (platform !== "custom" && embedUrl({ platform, url: fixed })) return fixed;
+      if (embedUrl({ platform, url: fixed }) || mediaKind(fixed)) return fixed;
     }
     return null;
   }
@@ -657,6 +657,9 @@ const BACKEND_URL = "{{ page.backend_url }}";
 
     requestJoin(room, room.code, {});
   });
+  ["st", "sl", "sc"].forEach(id => $(id).addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.isComposing) $("sGo").click();
+  }));
 
   function ago(t) {
     const m = Math.max(0, Math.round((Date.now() - t) / 60000));
@@ -945,7 +948,6 @@ const BACKEND_URL = "{{ page.backend_url }}";
     roomPeers = [];
     $("home").style.display = "none";
     $("view").style.display = "flex";
-    nudge($("view"), true);
     $("vt").textContent = r.title;
     $("vm").textContent = pname(r) + " · " + (r.privacy === "private" ? "Private" : "Public") + " · hosted by " + displayNick(r.host || "Host");
     const isHost = canDelete(r);
@@ -1239,8 +1241,13 @@ const BACKEND_URL = "{{ page.backend_url }}";
       const target = d.time + (d.playing ? 0.3 : 0);
       if (Math.abs(s.time - target) > 2.5) syncAd.seek(target);
     }
-    if (d.playing && !s.playing) syncAd.play();
-    else if (!d.playing && s.playing) syncAd.pause();
+    if (d.playing && !s.playing) {
+      syncAd.play();
+    } else if (!d.playing) {
+      const tp = $("player").querySelector(".tapplay");
+      if (tp) tp.remove();
+      if (s.playing) syncAd.pause();
+    }
   }
 
   async function showPlayer(r, isHost, opts) {
@@ -1516,12 +1523,24 @@ const BACKEND_URL = "{{ page.backend_url }}";
         stream.getTracks().forEach(t => t.stop());
         return;
       }
-      stream.getAudioTracks().forEach(t => local.addTrack(t));
+      stream.getAudioTracks().forEach(t => {
+        t.enabled = true;
+        local.addTrack(t);
+      });
       muted = false;
       micUi();
       send({ action: "presence", room_id: cur.id, voice: true, muted: false });
+      offerAt = {};
       Object.keys(pcs).forEach(closePc);
-      sendRtc("*", { t: "hello" });
+      for (const p of roomPeers) {
+        if (p.id === myPeerId) continue;
+        try {
+          offerAt[p.id] = Date.now();
+          const pc = mkPc(p.id);
+          await pc.setLocalDescription(await pc.createOffer());
+          sendRtc(p.id, { t: "offer", sdp: sd(pc) });
+        } catch (e) {}
+      }
       return;
     }
     muted = !muted;
