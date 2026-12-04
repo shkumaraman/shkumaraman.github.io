@@ -158,6 +158,7 @@ def view(room, full=False):
         "host": room.host,
         "owner": room.owner,
         "createdAt": room.created_at,
+        "memberCount": len(room.members),
     }
     if full or room.privacy == "public":
         data["url"] = room.url
@@ -208,6 +209,13 @@ async def to_room(room, obj, skip=None):
         await asyncio.gather(*(send_raw(c.ws, text) for c in targets))
 
 
+async def to_lobby(obj):
+    text = dumps(obj)
+    targets = [c for c in conns.values() if c.room_id is None]
+    if targets:
+        await asyncio.gather(*(send_raw(c.ws, text) for c in targets))
+
+
 async def to_all(obj):
     text = dumps(obj)
     targets = list(conns.values())
@@ -226,11 +234,13 @@ def member_room(conn, m):
     return room
 
 
-async def remove_member(peer_id, room_id):
+async def remove_member(peer_id, room_id, send_list=True):
     room = rooms.get(room_id)
     conn = conns.get(peer_id)
     if conn and conn.room_id == room_id:
         conn.room_id = None
+        if send_list:
+            await send(conn.ws, rooms_payload())
     if not room or peer_id not in room.members:
         return
     del room.members[peer_id]
@@ -238,6 +248,7 @@ async def remove_member(peer_id, room_id):
         await to_room(room, peers_payload(room))
     else:
         room.empty_since = time.time()
+    await to_lobby({"type": "room_count", "room_id": room.id, "count": len(room.members)})
 
 
 async def join_error(conn, room_id, reason):
@@ -280,7 +291,7 @@ async def handle_hello(ws, m):
     conns[peer_id] = conn
     if old and old.ws is not ws:
         if old.room_id:
-            await remove_member(peer_id, old.room_id)
+            await remove_member(peer_id, old.room_id, send_list=False)
         try:
             await old.ws.close(code=1000)
         except Exception:
@@ -372,7 +383,7 @@ async def on_join(conn, m):
         await join_error(conn, room_id, "full")
         return
     if conn.room_id and conn.room_id != room_id:
-        await remove_member(peer_id, conn.room_id)
+        await remove_member(peer_id, conn.room_id, send_list=False)
     prev = room.members.get(peer_id)
     room.members[peer_id] = Member(
         name=clean(m.get("name"), 24) or "Guest",
@@ -383,6 +394,7 @@ async def on_join(conn, m):
     conn.room_id = room_id
     await send(conn.ws, {"type": "joined", "room": view(room, True)})
     await to_room(room, peers_payload(room))
+    await to_lobby({"type": "room_count", "room_id": room.id, "count": len(room.members)})
 
 
 async def on_leave(conn, m):
@@ -492,7 +504,7 @@ async def cleanup(conn):
         return
     del conns[conn.peer_id]
     if conn.room_id:
-        await remove_member(conn.peer_id, conn.room_id)
+        await remove_member(conn.peer_id, conn.room_id, send_list=False)
 
 
 async def janitor():
@@ -515,7 +527,7 @@ async def janitor():
                 if not room_fails[rid]:
                     del room_fails[rid]
             if dead:
-                await to_all(rooms_payload())
+                await to_lobby(rooms_payload())
         except Exception:
             logger.exception("janitor error")
 
