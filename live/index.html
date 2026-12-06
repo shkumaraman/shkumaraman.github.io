@@ -24,22 +24,19 @@ body.light-mode{background:var(--light-bg);color:var(--light-text)}
 .sr-app,.sr-app *{box-sizing:border-box}
 .sr-app button:focus-visible,.sr-app input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .wrap{width:100%;max-width:600px;margin:0 auto}
-.sticky-ad{position:sticky;top:50px;z-index:999;width:320px;max-width:100%;height:100px;margin:0 auto;overflow:hidden;background:var(--dark-bg)}
+.sticky-ad{position:sticky;top:50px;z-index:999;width:320px;max-width:100%;height:100px;margin:0 auto 12px;overflow:hidden;background:var(--dark-bg)}
 .light-mode .sticky-ad{background:var(--light-bg)}
-.status{display:flex;align-items:center;justify-content:flex-end;gap:8px;font-size:12px;font-weight:600;color:var(--dark-text-muted);margin:8px 0 10px}
-.light-mode .status{color:var(--light-text-muted)}
-.dot{width:8px;height:8px;border-radius:50%;background:#9a9aa3}
-.dot.on{background:#22c55e;box-shadow:0 0 6px rgba(34,197,94,0.7)}
 h2.sec{font-size:16px;font-weight:700;margin:22px 0 12px;color:var(--dark-text)}
 .light-mode h2.sec{color:var(--light-text)}
-.btn{padding:9px 14px;border-radius:10px;border:0.5px solid var(--dark-border2);font:inherit;font-weight:600;font-size:13px;cursor:pointer;background:var(--dark-card);color:var(--dark-text);transition:transform 0.1s,background 0.15s}
+.btn{padding:9px 14px;border-radius:10px;border:0.5px solid var(--dark-border2);font:inherit;font-weight:600;font-size:13px;cursor:pointer;background:var(--dark-card);color:var(--dark-text);transition:transform 0.1s,background 0.15s,opacity 0.2s}
 .light-mode .btn{background:var(--light-surface);border-color:var(--light-border2);color:var(--light-text)}
 .btn:hover{background:var(--dark-input-focus)}
 .light-mode .btn:hover{background:var(--light-input-bg)}
 .btn:active{transform:scale(0.97)}
 .btn.go{background:var(--accent);border-color:var(--accent);color:#fff}
 .btn.go:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
-.btn:disabled{opacity:0.45;cursor:not-allowed}
+.btn:disabled{opacity:0.45;cursor:not-allowed;transform:none}
+.btn.go:disabled:hover{background:var(--accent);border-color:var(--accent)}
 .create{width:100%;padding:16px 13px;font-size:15px;font-weight:700;border-radius:12px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px}
 .create svg{width:38px;height:38px;flex-shrink:0;display:block}
 .create span{display:block;line-height:1.2}
@@ -233,11 +230,7 @@ h2.sec{font-size:16px;font-weight:700;margin:22px 0 12px;color:var(--dark-text)}
       </script>
     </div>
 
-    <div class="status">
-      <span class="dot" id="sdot"></span>
-      <span id="stext">Connecting</span>
-    </div>
-    <button class="btn go create" id="createBtn" type="button">
+    <button class="btn go create" id="createBtn" type="button" disabled>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
       <span>Create Room</span>
     </button>
@@ -633,6 +626,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
   document.querySelectorAll(".overlay").forEach(o => o.addEventListener("click", e => { if (e.target === o) closeAll(); }));
 
   function startDialog() {
+    if (!wsConnected) return;
     $("sl").value = "";
     $("st").value = "";
     $("sc").value = "";
@@ -720,7 +714,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
       const d = document.createElement("div");
       d.className = "empty";
       d.textContent = !wsConnected
-        ? "Server waking up... Rooms you start work locally until connected."
+        ? "Server waking up..."
         : filter === "all"
           ? "No rooms yet. Tap Create Room above to start one."
           : "No " + filter + " rooms right now.";
@@ -1639,8 +1633,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     sock.onopen = () => {
       myName = resolveNickname();
       wsConnected = true;
-      $("sdot").classList.add("on");
-      $("stext").textContent = "Live";
+      $("createBtn").disabled = false;
       send({ action: "hello", peer_id: myPeerId, secret: mySecret });
       render();
       if (cur) {
@@ -1652,8 +1645,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     sock.onclose = () => {
       if (ws !== sock) return;
       wsConnected = false;
-      $("sdot").classList.remove("on");
-      $("stext").textContent = "Reconnecting";
+      $("createBtn").disabled = true;
       reconnectTimer = setTimeout(connectSocket, 3000);
     };
     sock.onerror = () => { try { sock.close(); } catch (e) {} };
