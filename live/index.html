@@ -154,6 +154,8 @@ h2.sec{font-size:16px;font-weight:700;margin:22px 0 12px;color:var(--dark-text)}
 .stream-btn{display:inline-flex;align-items:center;padding:2px 8px;border-radius:99px;border:none;background:var(--accent);color:#fff;font:inherit;font-size:11px;font-weight:700;cursor:pointer;flex-shrink:0;transition:background 0.15s,transform 0.1s}
 .stream-btn:hover{background:var(--accent-hover)}
 .stream-btn:active{transform:scale(0.95)}
+.msg img.chat-img{max-width:100%;max-height:240px;border-radius:8px;display:block;margin-top:4px}
+.blur-media{filter:blur(20px);clip-path:inset(0 round 8px);cursor:pointer;transition:filter 0.3s ease}
 .chat-controls-wrapper{display:flex;flex-direction:column;background:var(--dark-surface);border-top:0.5px solid var(--dark-border);z-index:1000;flex-shrink:0;width:100%}
 .light-mode .chat-controls-wrapper{background:var(--light-surface);border-top-color:var(--light-border2)}
 .chat-controls{display:flex;align-items:center;padding:7px 10px;gap:6px;width:100%;box-sizing:border-box}
@@ -161,12 +163,18 @@ h2.sec{font-size:16px;font-weight:700;margin:22px 0 12px;color:var(--dark-text)}
 .light-mode .mic-btn{background:var(--light-input-bg);border-color:var(--light-border2);color:var(--light-icon-color)}
 .mic-btn[aria-pressed="true"]{background:var(--skip-red);border-color:var(--skip-red-border);color:var(--skip-red-text)}
 .mic-btn:disabled{opacity:0.45;cursor:not-allowed}
-.chat-controls input{flex:1;width:100%;padding:8px 12px;border-radius:8px;border:0.5px solid var(--dark-border2);background:var(--dark-input-bg);color:var(--dark-text);font-size:13px;outline:none;transition:border-color 0.15s,background 0.15s}
-.chat-controls input::placeholder{color:var(--dark-text-dim)}
-.chat-controls input:focus{background:var(--dark-input-focus);border-color:var(--accent-border)}
-.light-mode .chat-controls input{background:var(--light-input-bg);border-color:var(--light-border2);color:var(--light-text)}
-.light-mode .chat-controls input::placeholder{color:var(--light-text-dim)}
-.light-mode .chat-controls input:focus{background:var(--light-input-focus);border-color:var(--accent-border)}
+.input-area{flex:1;position:relative;display:flex;align-items:center}
+.chat-controls .input-area input{width:100%;padding:8px 38px 8px 12px;border-radius:8px;border:0.5px solid var(--dark-border2);background:var(--dark-input-bg);color:var(--dark-text);font-size:13px;outline:none;transition:border-color 0.15s,background 0.15s}
+.chat-controls .input-area input::placeholder{color:var(--dark-text-dim)}
+.chat-controls .input-area input:focus{background:var(--dark-input-focus);border-color:var(--accent-border)}
+.light-mode .chat-controls .input-area input{background:var(--light-input-bg);border-color:var(--light-border2);color:var(--light-text)}
+.light-mode .chat-controls .input-area input::placeholder{color:var(--light-text-dim)}
+.light-mode .chat-controls .input-area input:focus{background:var(--light-input-focus);border-color:var(--accent-border)}
+.input-icons{position:absolute;right:4px;top:50%;transform:translateY(-50%);display:flex;align-items:center}
+.icon-btn{background:none;border:none;color:var(--dark-icon-color);font-size:14px;cursor:pointer;width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:7px;transition:all 0.15s}
+.icon-btn:hover{color:var(--dark-text);background:var(--dark-icon-hover-bg)}
+.light-mode .icon-btn{color:var(--light-icon-color)}
+.light-mode .icon-btn:hover{color:var(--light-text);background:var(--light-icon-hover-bg)}
 .send-btn{width:34px;height:34px;border-radius:8px;background:var(--accent);border:none;color:#fff;font-size:13px;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:background 0.15s;flex-shrink:0}
 .send-btn:hover{background:var(--accent-hover)}
 .info-section{padding:20px 0;max-width:600px;margin:30px auto 20px;border-top:1px solid var(--dark-border2);box-sizing:border-box}
@@ -370,10 +378,16 @@ h2.sec{font-size:16px;font-weight:700;margin:22px 0 12px;color:var(--dark-text)}
       <div class="chat-controls">
         <button class="mic-btn" id="mic" type="button" aria-pressed="false" aria-label="Mute microphone" title="Mute microphone"></button>
         <button class="mic-btn" id="spk" type="button" aria-pressed="false" aria-label="Mute speaker" title="Mute speaker"></button>
-        <input id="msg" type="text" maxlength="300" placeholder="Type your message..." autocomplete="off">
+        <div class="input-area">
+          <input id="msg" type="text" maxlength="300" placeholder="Type your message..." autocomplete="off">
+          <div class="input-icons">
+            <button type="button" id="imgBtn" class="icon-btn" title="Send Image" aria-label="Send Image"><i class="fas fa-image"></i></button>
+          </div>
+        </div>
         <button class="send-btn" id="sendBtn" type="button" title="Send" aria-label="Send"><i class="fas fa-paper-plane"></i></button>
       </div>
     </div>
+    <input type="file" id="imgInput" accept="image/*" style="display:none">
   </div>
 
   <div class="overlay" id="ovDel" role="alertdialog" aria-modal="true" aria-labelledby="dtitle">
@@ -543,7 +557,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
   function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
   function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
   function randomId() {
-    return (window.crypto && crypto.randomUUID)
+    return (window.crypto && window.crypto.randomUUID)
       ? crypto.randomUUID()
       : Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
   }
@@ -595,7 +609,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
   let rooms = [], filter = "all", ws = null, wsConnected = false, autoJoinDone = !qRoom, reconnectTimer = null;
   let privacy = "public", joining = null, pending = null, delRoom = null;
   let cur = null, curCode = "", roomPeers = [], recreateTried = false, homeScrollY = 0;
-  let local = null, pcs = {}, auds = {}, muted = false, speakerMuted = false, pend = {}, offerAt = {};
+  let local = null, pcs = {}, auds = {}, dcs = {}, imgBuffers = {}, muted = false, speakerMuted = false, pend = {}, offerAt = {};
   let micDenied = false, retryCount = {};
   let syncAd = null, syncTimer = null, syncLast = null, syncSentAt = 0, syncGot = false, hlsInst = null, hlsLive = false, mediaToken = 0;
   const hostIds = new Set();
@@ -1019,6 +1033,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     cur = null;
     curCode = "";
     roomPeers = [];
+    imgBuffers = {};
     pending = null;
     offerAt = {};
     $("player").textContent = "";
@@ -1414,6 +1429,148 @@ const BACKEND_URL = "{{ page.backend_url }}";
   $("sendBtn").addEventListener("click", sendMsg);
   $("msg").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) sendMsg(); });
 
+  function safeImageSrc(src) {
+    if (typeof src !== "string") return null;
+    return /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(src) ? src : null;
+  }
+
+  function appendImageLine(name, dataUrl, isMe = false) {
+    const safeSrc = safeImageSrc(dataUrl);
+    if (!safeSrc) return;
+    const row = document.createElement("div");
+    row.className = "msg-row " + (isMe ? "me" : "stranger");
+    const bubble = document.createElement("div");
+    bubble.className = "msg";
+
+    if (!isMe) {
+      const sender = document.createElement("span");
+      sender.className = "msg-sender";
+      sender.textContent = displayNick(name);
+      sender.title = "Find " + displayNick(name);
+      sender.addEventListener("click", () => openUserSearch(name));
+      bubble.appendChild(sender);
+    }
+
+    const img = document.createElement("img");
+    img.src = safeSrc;
+    img.alt = "Shared image";
+    img.className = "chat-img blur-media";
+    img.title = "Tap to view image";
+    img.addEventListener("click", function (e) {
+      e.stopPropagation();
+      this.classList.remove("blur-media");
+      this.title = "";
+    }, { once: true });
+
+    bubble.appendChild(img);
+    row.appendChild(bubble);
+    const c = $("chat");
+    c.appendChild(row);
+    c.scrollTop = c.scrollHeight;
+  }
+
+  function compressImage(file) {
+    return new Promise((resolve, reject) => {
+      if (file.type === "image/gif" && file.size <= 2 * 1024 * 1024) {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = reject;
+        return r.readAsDataURL(file);
+      }
+      const reader = new FileReader();
+      reader.onerror = reject;
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = reject;
+        img.onload = () => {
+          const MAX = 1280;
+          let { width: w, height: h } = img;
+          if (w > MAX || h > MAX) {
+            if (w > h) { h = Math.round((h * MAX) / w); w = MAX; }
+            else { w = Math.round((w * MAX) / h); h = MAX; }
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL("image/jpeg", 0.78));
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function sendP2PImage(dataUrl) {
+    const channels = Object.values(dcs).filter(dc => dc.readyState === "open");
+    if (!channels.length) {
+      notice("No peer connected yet to receive image.");
+      return;
+    }
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const CHUNK = 16384;
+    const total = Math.ceil(dataUrl.length / CHUNK);
+    const meta = JSON.stringify({ t: "img_meta", id, name: myName, total });
+
+    for (const dc of channels) {
+      try { dc.send(meta); } catch (e) {}
+    }
+
+    for (let i = 0; i < total; i++) {
+      const part = JSON.stringify({ t: "img_chunk", id, i, data: dataUrl.slice(i * CHUNK, (i + 1) * CHUNK) });
+      for (const dc of channels) {
+        if (dc.readyState !== "open") continue;
+        if (dc.bufferedAmount > 262144) {
+          await new Promise(r => {
+            const done = () => { dc.removeEventListener("bufferedamountlow", done); r(); };
+            dc.addEventListener("bufferedamountlow", done);
+            setTimeout(done, 120);
+          });
+        }
+        try { dc.send(part); } catch (e) {}
+      }
+    }
+  }
+
+  function handleDcMessage(fromId, raw) {
+    let m;
+    try { m = JSON.parse(raw); } catch (e) { return; }
+    if (m.t === "img_meta" && m.id && m.total > 0 && m.total <= 250) {
+      imgBuffers[m.id] = { name: m.name || "Guest", total: m.total, chunks: new Array(m.total), got: 0 };
+      setTimeout(() => { delete imgBuffers[m.id]; }, 30000);
+    } else if (m.t === "img_chunk" && imgBuffers[m.id]) {
+      const buf = imgBuffers[m.id];
+      if (m.i >= 0 && m.i < buf.total && !buf.chunks[m.i]) {
+        buf.chunks[m.i] = m.data;
+        buf.got++;
+        if (buf.got === buf.total) {
+          const fullUrl = buf.chunks.join("");
+          delete imgBuffers[m.id];
+          appendImageLine(buf.name, fullUrl, false);
+        }
+      }
+    }
+  }
+
+  $("imgBtn").addEventListener("click", () => $("imgInput").click());
+  $("imgInput").addEventListener("change", async e => {
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (!file || !cur) return;
+    if (file.size > 10 * 1024 * 1024) {
+      notice("Image size limit is 10MB.");
+      return;
+    }
+    try {
+      myName = resolveNickname();
+      const compressed = await compressImage(file);
+      appendImageLine(myName, compressed, true);
+      await sendP2PImage(compressed);
+    } catch (err) {
+      notice("Could not process image.");
+    }
+  });
+
   function micUi() {
     const has = !!(local && local.getAudioTracks().length);
     const off = !has || muted;
@@ -1444,6 +1601,12 @@ const BACKEND_URL = "{{ page.backend_url }}";
     const pc = new RTCPeerConnection(ICE);
     pcs[id] = pc;
     pend[id] = [];
+    const dc = pc.createDataChannel("media", { negotiated: true, id: 0 });
+    dc.bufferedAmountLowThreshold = 65536;
+    dcs[id] = dc;
+    dc.onmessage = ev => handleDcMessage(id, ev.data);
+    dc.onclose = () => { delete dcs[id]; };
+
     const ts = local ? local.getTracks() : [];
     if (ts.length) ts.forEach(t => pc.addTrack(t, local));
     else pc.addTransceiver("audio", { direction: "recvonly" });
@@ -1478,6 +1641,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
   }
 
   function closePc(id) {
+    if (dcs[id]) { try { dcs[id].close(); } catch (e) {} delete dcs[id]; }
     if (pcs[id]) { try { pcs[id].close(); } catch (e) {} delete pcs[id]; }
     if (auds[id]) { auds[id].remove(); delete auds[id]; }
     delete pend[id];
