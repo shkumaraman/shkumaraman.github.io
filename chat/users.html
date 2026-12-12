@@ -861,7 +861,7 @@ body.light-mode {
   <p>Welcome to the live user directory on TalkRush. Explore real-time active users from around the world who are online right now and ready to chat. Whether you want to meet random strangers, find like-minded people, or start spontaneous conversations, our live directory allows you to connect without waiting in long queues.</p>
 
   <h2>Real-Time Status & Instant Matchmaking</h2>
-  <p>Our platform continuously updates online status so you never waste time messaging inactive accounts. You can browse active cards, check when users joined, and instantly send a friend request or launch a private direct conversation with a single tap.</p>
+  <p>Our platform continuously updates online status so you never waste time messaging inactive accounts. You can browse active cards, see who is online, and instantly send a friend request or launch a private direct conversation with a single tap.</p>
 
   <h2>Text, Media & High-Quality Calling</h2>
   <p>Take your online friendships further. Once you connect with active users, enjoy full 1v1 text chat, share photos, search trending GIFs, and jump directly into high-quality peer-to-peer audio or video calls straight from your browser.</p>
@@ -885,7 +885,7 @@ body.light-mode {
       <details>
         <summary>How does the live online user list update?</summary>
         <div class="faq-answer">
-          The active list refreshes in real-time. Whenever a stranger joins or interacts on the platform, their presence card appears automatically with an active timestamp. Inactive accounts older than 3 hours are automatically pruned so you only connect with people who are currently online.
+          The active list refreshes in real-time. Whenever a stranger joins or interacts on the platform, their presence card appears automatically. Inactive accounts older than 3 hours are automatically pruned so you only connect with people who are currently online.
         </div>
       </details>
     </div>
@@ -992,15 +992,6 @@ const parseSearchTerm = (input) => {
   return raw.replace(/^(\s*TR\|)+/i, '').trim();
 };
 
-const timeAgo = (timestamp) => {
-  if (!timestamp) return "Just now";
-  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-  if (seconds < 60) return "Just now";
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  return `${Math.floor(minutes / 60)}h ago`;
-};
-
 const isWithinHours = (timestamp) => !timestamp || (Date.now() - timestamp) <= HOURS_MS;
 
 const ui = {
@@ -1023,11 +1014,6 @@ function setGridNotice(id, html) {
     usersGrid.appendChild(el);
   }
   el.innerHTML = html;
-}
-
-function updateStatusTime(el, timestamp) {
-  el.textContent = `Active · ${timeAgo(timestamp)}`;
-  el.setAttribute('datetime', new Date(timestamp).toISOString());
 }
 
 function renderActionButtons(card, nickname) {
@@ -1085,7 +1071,7 @@ function updateAllFriendButtons() {
   });
 }
 
-function fillUserCard(card, nickname, { gender = '', country = '', timestamp = 0 } = {}) {
+function fillUserCard(card, nickname, { gender = '', country = '', showId = false } = {}) {
   const displayName = displayNick(nickname);
 
   const avatar = document.createElement('div');
@@ -1127,18 +1113,16 @@ function fillUserCard(card, nickname, { gender = '', country = '', timestamp = 0
     userInfo.appendChild(metaRow);
   }
 
-  const statusEl = document.createElement(timestamp ? 'time' : 'span');
-  statusEl.className = 'status-time-text';
-  if (timestamp) {
-    updateStatusTime(statusEl, timestamp);
-  } else {
+  if (showId) {
+    const statusEl = document.createElement('span');
+    statusEl.className = 'status-time-text';
     statusEl.textContent = `ID: ${nickname}`;
-  }
 
-  const userStatus = document.createElement('div');
-  userStatus.className = 'user-status';
-  userStatus.appendChild(statusEl);
-  userInfo.appendChild(userStatus);
+    const userStatus = document.createElement('div');
+    userStatus.className = 'user-status';
+    userStatus.appendChild(statusEl);
+    userInfo.appendChild(userStatus);
+  }
 
   card.dataset.nickname = nickname;
   card.replaceChildren(avatar, userInfo);
@@ -1166,8 +1150,7 @@ function upsertUserCard(safeKey, userData) {
   card.dataset.timestamp = timestamp;
   fillUserCard(card, nickname, {
     gender: userData.gender || '',
-    country: userData.country || '',
-    timestamp
+    country: userData.country || ''
   });
 
   const nextCard = Array.from(usersGrid.querySelectorAll(ONLINE_CARD_SELECTOR))
@@ -1195,7 +1178,7 @@ function renderSearchedUserCard() {
   const card = document.createElement('article');
   card.className = 'user-card searched-user-card';
   card.id = SEARCHED_CARD_ID;
-  fillUserCard(card, `TR|${searchedTerm}`);
+  fillUserCard(card, `TR|${searchedTerm}`, { showId: true });
   usersGrid.prepend(card);
 }
 
@@ -1482,10 +1465,7 @@ setInterval(() => {
     if (!ts) return;
     if (!isWithinHours(ts)) {
       card.remove();
-      return;
     }
-    const statusEl = card.querySelector('.status-time-text');
-    if (statusEl) updateStatusTime(statusEl, ts);
   });
   updateGridState();
 }, 60000);
