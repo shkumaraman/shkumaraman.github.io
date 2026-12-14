@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Custom Reels Infinite Feed</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    body {
+      background-color: #000;
+      color: #fff;
+      font-family: sans-serif;
+      overflow: hidden;
+    }
+    /* Reels jaisa vertical snap container */
+    #reels-container {
+      height: 100vh;
+      width: 100vw;
+      max-width: 450px; /* Mobile view jaisa look */
+      margin: 0 auto;
+      overflow-y: scroll;
+      scroll-snap-type: y mandatory;
+      scrollbar-width: none; /* Firefox scrollbar hide */
+    }
+    #reels-container::-webkit-scrollbar {
+      display: none; /* Chrome/Safari scrollbar hide */
+    }
+    .reel-card {
+      height: 100vh;
+      width: 100%;
+      scroll-snap-align: start;
+      position: relative;
+      background: #111;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .reel-info {
+      position: absolute;
+      bottom: 30px;
+      left: 15px;
+      right: 15px;
+      background: linear-gradient(transparent, rgba(0,0,0,0.8));
+      padding: 15px;
+      border-radius: 8px;
+      pointer-events: none;
+    }
+    .loader {
+      text-align: center;
+      padding: 20px;
+      font-size: 14px;
+      color: #aaa;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="reels-container">
+    <!-- Videos yahan dynamically add hongi -->
+  </div>
+
+  <script>
+    const container = document.getElementById('reels-container');
+
+    // Aapke tokens aur initial details
+    const CONFIG = {
+      mediaId: "3994731450662227455",
+      csrfToken: "VLDfzFooJwJaVVBBVjiSqn",
+      lsdToken: "AdRMmFPls2svqSE4qVrUfZ9xCw0",
+      cursor: "AQHTgHBo7V4bbxO5wciCJn4amTTk6kJ8a3E7AYoMvkGZzmSBLSa_9Wa4J_zith6zfnZK",
+      hasNextPage: true,
+      isLoading: false
+    };
+
+    // 1. Instagram GraphQL se data fetch karne ka function
+    async function fetchReels(count = 4) {
+      if (CONFIG.isLoading || !CONFIG.hasNextPage) return;
+      CONFIG.isLoading = true;
+
+      const variables = {
+        count: count,
+        cursor: CONFIG.cursor,
+        isSeoVisit: true,
+        mediaId: CONFIG.mediaId,
+        numRelatedPosts: 24,
+        shid: "",
+        skip_sharer: true
+      };
+
+      try {
+        // Note: Browser CORS block se bachne ke liye ya to CORS extension use karein 
+        // ya is URL ki jagah apne local proxy server ka URL dalein
+        const response = await fetch("https://www.instagram.com/api/graphql", {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            "x-csrftoken": CONFIG.csrfToken,
+            "x-fb-friendly-name": "PolarisLoggedOutImmersiveViewerStackedRelatedClipsRefetchableQuery",
+            "x-fb-lsd": CONFIG.lsdToken,
+            "x-ig-app-id": "1217981644879628"
+          },
+          body: new URLSearchParams({
+            "lsd": CONFIG.lsdToken,
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "PolarisLoggedOutImmersiveViewerStackedRelatedClipsRefetchableQuery",
+            "variables": JSON.stringify(variables),
+            "doc_id": "39314977528148303"
+          })
+        });
+
+        const json = await response.json();
+        const connection = json?.data?.xdt_api__v1__clips__home__connection_v2 || 
+                           Object.values(json?.data || {})[0];
+
+        const edges = connection?.edges || [];
+        const pageInfo = connection?.page_info || {};
+
+        // Agle batch ke liye cursor update karein
+        CONFIG.cursor = pageInfo.end_cursor || null;
+        CONFIG.hasNextPage = pageInfo.has_next_page || false;
+
+        const reels = edges.map(edge => {
+          const media = edge.node?.media;
+          return {
+            videoUrl: media?.video_versions?.[0]?.url,
+            caption: media?.caption?.text || "Instagram Reel"
+          };
+        }).filter(item => item.videoUrl);
+
+        renderReels(reels);
+      } catch (err) {
+        console.error("Fetch Error (CORS ya Token expire ho sakta hai):", err);
+      } finally {
+        CONFIG.isLoading = false;
+      }
+    }
+
+    // 2. Videos ko HTML mein add karna
+    function renderReels(reels) {
+      reels.forEach(reel => {
+        const card = document.createElement('div');
+        card.className = 'reel-card';
+
+        const video = document.createElement('video');
+        video.src = reel.videoUrl;
+        video.loop = true;
+        video.playsInline = true;
+        video.muted = true; // Autoplay ke liye pehle mute zaroori hai
+
+        // Screen par tap karne se mute/unmute toggle hoga
+        card.addEventListener('click', () => {
+          video.muted = !video.muted;
+        });
+
+        const info = document.createElement('div');
+        info.className = 'reel-info';
+        info.innerText = reel.caption.slice(0, 100) + (reel.caption.length > 100 ? "..." : "");
+
+        card.appendChild(video);
+        card.appendChild(info);
+        container.appendChild(card);
+
+        // Video visibility observer lagayein
+        videoObserver.observe(video);
+      });
+    }
+
+    // 3. Auto-Play / Auto-Pause jab user scroll kare
+    const videoObserver = new IntersectionObserver((entries) => {
+      entries.forEach(entry => {
+        const video = entry.target;
+        if (entry.isIntersecting) {
+          video.play().catch(() => {});
+        } else {
+          video.pause();
+          video.currentTime = 0;
+        }
+      });
+    }, { threshold: 0.7 }); // Jab 70% video screen par ho tab play ho
+
+    // 4. Infinite Scroll Detection (Jab user neeche pahunchne wala ho)
+    container.addEventListener('scroll', () => {
+      const { scrollTop, scrollHeight, clientHeight } = container;
+      // Neeche se 2 videos pehle hi naya batch load kar lein
+      if (scrollTop + clientHeight >= scrollHeight - (clientHeight * 1.5)) {
+        fetchReels(4);
+      }
+    });
+
+    // Shuruat mein pehli 4 reels load karein
+    fetchReels(4);
+  </script>
+</body>
+</html>
