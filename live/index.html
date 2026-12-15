@@ -505,6 +505,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
   }
 
   const isSafeUrl = u => /^https?:\/\//i.test(String(u || ""));
+  const isPlayableSecureUrl = u => location.protocol === "https:" ? /^https:\/\//i.test(String(u || "")) : isSafeUrl(u);
   function openUrl(u) { if (isSafeUrl(u)) window.open(u, "_blank", "noopener"); }
   function fixUrl(u) {
     u = u.trim();
@@ -541,7 +542,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
       const fixed = fixUrl(cleaned);
       if (!fixed) continue;
       const platform = detectPlatform(fixed);
-      if (embedUrl({ platform, url: fixed }) || mediaKind(fixed)) return fixed;
+      if (embedUrl({ platform, url: fixed }) || (mediaKind(fixed) && isPlayableSecureUrl(fixed))) return fixed;
     }
     return null;
   }
@@ -616,7 +617,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
   const loaded = {};
   const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
 
-  if (qRoom) setTimeout(() => { autoJoinDone = true; }, 20000);
+  if (qRoom) setTimeout(() => { autoJoinDone = true; }, 90000);
 
   const wsOpen = () => !!ws && ws.readyState === 1;
   function send(o) { if (wsOpen()) { ws.send(JSON.stringify(o)); return true; } return false; }
@@ -635,7 +636,11 @@ const BACKEND_URL = "{{ page.backend_url }}";
     return loaded[src];
   }
 
-  const closeAll = () => document.querySelectorAll(".overlay").forEach(o => o.classList.remove("open"));
+  const closeAll = () => {
+    document.querySelectorAll(".overlay").forEach(o => o.classList.remove("open"));
+    const pb = $("pbtn");
+    if (pb) pb.setAttribute("aria-expanded", "false");
+  };
   document.addEventListener("keydown", e => { if (e.key === "Escape") closeAll(); });
   document.querySelectorAll(".overlay").forEach(o => o.addEventListener("click", e => { if (e.target === o) closeAll(); }));
 
@@ -675,8 +680,12 @@ const BACKEND_URL = "{{ page.backend_url }}";
     $("serr").textContent = "";
 
     const platform = detectPlatform(link);
-    if (!embedUrl({ platform, url: link }) && !mediaKind(link)) {
+    const kind = mediaKind(link);
+    if (!embedUrl({ platform, url: link }) && !kind) {
       return fail(platform === "custom" ? "Only https links can be opened here." : "This " + P(platform).name + " link can’t be played here.");
+    }
+    if (kind && !isPlayableSecureUrl(link)) {
+      return fail("Only https links can be opened here.");
     }
 
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -790,7 +799,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     if (r.privacy === "private" && !canDelete(r)) {
       joining = r;
       $("jt").textContent = r.title;
-      $("jc").value = "";
+      $("jc").value = savedCode(r.id);
       $("jerr").textContent = "";
       $("ovJoin").classList.add("open");
       $("jc").focus();
@@ -852,7 +861,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     hostIds.delete(r.id);
     saveCode(r.id, "");
     delRoom = null;
-    if (cur && cur.id === r.id) leave();
+    if (cur && cur.id === r.id) leave(false);
   });
   $("vDel").innerHTML = TRASH;
   $("vDel").addEventListener("click", () => askDelete(cur));
@@ -975,7 +984,10 @@ const BACKEND_URL = "{{ page.backend_url }}";
     });
   }
 
-  $("pbtn").addEventListener("click", () => $("ovPeople").classList.add("open"));
+  $("pbtn").addEventListener("click", () => {
+    $("ovPeople").classList.add("open");
+    $("pbtn").setAttribute("aria-expanded", "true");
+  });
   $("pClose").addEventListener("click", closeAll);
   $("shareBtn").innerHTML = SHARE_ICO;
   $("shareBtn").addEventListener("click", async () => {
@@ -1005,6 +1017,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     document.body.style.overflow = "hidden";
     cur = r;
     curCode = code || "";
+    if (r.privacy === "private" && curCode) saveCode(r.id, curCode);
     roomPeers = [];
     $("home").style.display = "none";
     $("view").style.display = "flex";
@@ -1024,12 +1037,12 @@ const BACKEND_URL = "{{ page.backend_url }}";
     startVoice();
   }
 
-  function leave() {
+  function leave(notify = true) {
     mediaToken++;
     stopSync();
     stopVoice();
     destroyHls();
-    if (cur) send({ action: "leave_room", room_id: cur.id });
+    if (cur && notify) send({ action: "leave_room", room_id: cur.id });
     cur = null;
     curCode = "";
     roomPeers = [];
@@ -1044,7 +1057,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
     window.scrollTo(0, homeScrollY);
     requestAnimationFrame(() => window.scrollTo(0, homeScrollY));
   }
-  $("back").addEventListener("click", leave);
+  $("back").addEventListener("click", () => leave(true));
 
   function ytId(u) {
     const m = u.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/|live\/))([\w-]{11})/);
@@ -1327,7 +1340,12 @@ const BACKEND_URL = "{{ page.backend_url }}";
 
     const kind = r.platform === "custom" ? mediaKind(r.url) : null;
 
-    if (kind === "image" && isSafeUrl(r.url)) {
+    if (kind && !isPlayableSecureUrl(r.url)) {
+      noEmbed(r, "Only https links can be opened here.");
+      return;
+    }
+
+    if (kind === "image") {
       const img = document.createElement("img");
       img.alt = r.title || "Image";
       img.referrerPolicy = "no-referrer";
@@ -1337,7 +1355,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
       return;
     }
 
-    if (kind === "audio" && isSafeUrl(r.url)) {
+    if (kind === "audio") {
       const a = document.createElement("audio");
       a.controls = true;
       a.autoplay = true;
@@ -1350,7 +1368,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
       return;
     }
 
-    if (kind === "video" && isSafeUrl(r.url)) {
+    if (kind === "video") {
       const v = document.createElement("video");
       v.playsInline = true;
       v.controls = true;
@@ -1677,7 +1695,10 @@ const BACKEND_URL = "{{ page.backend_url }}";
         offerAt[fromId] = Date.now();
         closePc(fromId);
         const pc = mkPc(fromId);
-        await pc.setLocalDescription(await pc.createOffer());
+        const offer = await pc.createOffer();
+        if (!cur || pcs[fromId] !== pc) return;
+        await pc.setLocalDescription(offer);
+        if (!cur || pcs[fromId] !== pc) return;
         sendRtc(fromId, { t: "offer", sdp: sd(pc) });
         return;
       }
@@ -1685,8 +1706,12 @@ const BACKEND_URL = "{{ page.backend_url }}";
         closePc(fromId);
         const pc = mkPc(fromId);
         await pc.setRemoteDescription(d.sdp);
+        if (!cur || pcs[fromId] !== pc) return;
         await flush(fromId);
-        await pc.setLocalDescription(await pc.createAnswer());
+        const answer = await pc.createAnswer();
+        if (!cur || pcs[fromId] !== pc) return;
+        await pc.setLocalDescription(answer);
+        if (!cur || pcs[fromId] !== pc) return;
         sendRtc(fromId, { t: "answer", sdp: sd(pc) });
       } else if (d.t === "answer" && pcs[fromId]) {
         await pcs[fromId].setRemoteDescription(d.sdp);
@@ -1751,7 +1776,10 @@ const BACKEND_URL = "{{ page.backend_url }}";
         try {
           offerAt[p.id] = Date.now();
           const pc = mkPc(p.id);
-          await pc.setLocalDescription(await pc.createOffer());
+          const offer = await pc.createOffer();
+          if (!cur || pcs[p.id] !== pc) continue;
+          await pc.setLocalDescription(offer);
+          if (!cur || pcs[p.id] !== pc) continue;
           sendRtc(p.id, { t: "offer", sdp: sd(pc) });
         } catch (e) {}
       }
@@ -1774,8 +1802,10 @@ const BACKEND_URL = "{{ page.backend_url }}";
 
   function handleJoinError(m) {
     if (pending && (!m.room_id || pending.room.id === m.room_id)) {
+      const failedRoomId = pending.room.id;
       pending = null;
       if (m.reason === "wrong_code") {
+        saveCode(failedRoomId, "");
         $("jerr").textContent = "Wrong passcode.";
       } else {
         closeAll();
@@ -1790,7 +1820,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
         send({ action: "join_room", room_id: cur.id, name: myName, host: true, code: curCode });
         return;
       }
-      leave();
+      leave(false);
       alert("You were disconnected from the room.");
     }
   }
@@ -1827,11 +1857,9 @@ const BACKEND_URL = "{{ page.backend_url }}";
         Object.keys(shuffleOrder).forEach(k => { if (!ids.has(k)) delete shuffleOrder[k]; });
         if (!cur) render();
         if (!autoJoinDone && !cur) {
+          autoJoinDone = true;
           const target = rooms.find(x => x.id === qRoom);
-          if (target) {
-            autoJoinDone = true;
-            attemptJoin(target);
-          }
+          if (target) attemptJoin(target);
         }
       } else if (m.type === "room_count") {
         const r = rooms.find(x => x.id === m.room_id);
@@ -1839,7 +1867,15 @@ const BACKEND_URL = "{{ page.backend_url }}";
           r.memberCount = m.count;
           if (!cur) render();
         }
+      } else if (m.type === "room_updated" && m.room) {
+        rooms = rooms.map(x => x.id === m.room.id ? Object.assign({}, x, m.room) : x);
+        if (cur && cur.id === m.room.id) {
+          await applyRoomMedia(m.room.url, m.room.platform, canDelete(cur));
+        } else if (!cur) {
+          render();
+        }
       } else if (m.type === "joined" && m.room) {
+        recreateTried = false;
         if (pending && pending.room.id === m.room.id) {
           const p = pending;
           pending = null;
@@ -1850,7 +1886,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
         saveCode(m.room_id, "");
         pending = null;
         closeAll();
-        if (cur && cur.id === m.room_id) leave();
+        if (cur && cur.id === m.room_id) leave(false);
         alert(m.reason === "limit" ? "Room limit reached. Delete an old room first." : "Could not create this room.");
       } else if (m.type === "error" && m.reason === "bad_secret") {
         lsSet("sr_peer_id", "");
@@ -1859,6 +1895,7 @@ const BACKEND_URL = "{{ page.backend_url }}";
       } else if (m.type === "join_error") {
         handleJoinError(m);
       } else if (m.type === "peers" && cur && m.room_id === cur.id) {
+        recreateTried = false;
         const activeIds = new Set((m.peers || []).map(p => p.id));
         Object.keys(pcs).forEach(pid => { if (!activeIds.has(pid)) closePc(pid); });
         drawPeers(m.peers || []);
@@ -1871,10 +1908,10 @@ const BACKEND_URL = "{{ page.backend_url }}";
       } else if (m.type === "room_deleted") {
         rooms = rooms.filter(x => x.id !== m.room_id);
         if (!cur) render();
-        if (cur && cur.id === m.room_id) leave();
+        if (cur && cur.id === m.room_id) leave(false);
       } else if (m.type === "kicked" && cur && m.room_id === cur.id) {
         closeAll();
-        leave();
+        leave(false);
         alert("You were removed from the room by the host.");
       }
     };
