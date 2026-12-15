@@ -2,18 +2,19 @@ import asyncio
 import hashlib
 import hmac
 import html
+import http.client
 import ipaddress
 import json
 import logging
 import re
 import socket
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +36,21 @@ PLATFORM_DOMAINS = {
     "instagram": ("instagram.com", "instagr.am"),
     "custom": (),
 }
+IFRAME_SKIP_DOMAINS = (
+    "googletagmanager.com",
+    "google-analytics.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "facebook.com",
+    "connect.facebook.net",
+    "recaptcha.net",
+    "hcaptcha.com",
+    "challenges.cloudflare.com",
+    "stripe.com",
+    "accounts.google.com",
+    "platform.twitter.com",
+)
 EMOJIS = {"😂", "❤️", "👏", "🔥", "😮", "😡", "😢"}
 RTC_TYPES = {"hello", "offer", "answer", "ice", "bye", "sync", "syncreq", "change_media"}
 
@@ -118,7 +134,7 @@ class Conn:
 
 rooms = {}
 conns = {}
-secrets = {}
+secrets = OrderedDict()
 code_fails = {}
 room_fails = {}
 
@@ -189,7 +205,10 @@ async def send_raw(ws, text):
     try:
         await asyncio.wait_for(ws.send_text(text), SEND_TIMEOUT)
     except Exception:
-        pass
+        try:
+            await ws.close(code=1001)
+        except Exception:
+            pass
 
 
 async def send(ws, obj):
@@ -212,13 +231,6 @@ async def to_room(room, obj, skip=None):
 async def to_lobby(obj):
     text = dumps(obj)
     targets = [c for c in conns.values() if c.room_id is None]
-    if targets:
-        await asyncio.gather(*(send_raw(c.ws, text) for c in targets))
-
-
-async def to_all(obj):
-    text = dumps(obj)
-    targets = list(conns.values())
     if targets:
         await asyncio.gather(*(send_raw(c.ws, text) for c in targets))
 
@@ -278,14 +290,23 @@ async def handle_hello(ws, m):
     digest = hashlib.sha256(secret.encode()).hexdigest()
     known = secrets.get(peer_id)
     if known is None:
-        if len(secrets) >= MAX_PEERS:
-            await ws.close(code=1008)
-            return None
+        while len(secrets) >= MAX_PEERS:
+            evicted = False
+            for old_pid in list(secrets):
+                if old_pid not in conns:
+                    del secrets[old_pid]
+                    evicted = True
+                    break
+            if not evicted:
+                await ws.close(code=1008)
+                return None
         secrets[peer_id] = digest
     elif not hmac.compare_digest(known, digest):
         await send(ws, {"type": "error", "reason": "bad_secret"})
         await ws.close(code=1008)
         return None
+    else:
+        secrets.move_to_end(peer_id)
     conn = Conn(ws, peer_id)
     old = conns.get(peer_id)
     conns[peer_id] = conn
@@ -339,7 +360,7 @@ async def on_create(conn, m):
         owner=conn.peer_id,
         created_at=int(time.time() * 1000),
     )
-    await to_all(rooms_payload())
+    await to_lobby(rooms_payload())
 
 
 async def on_update(conn, m):
@@ -354,7 +375,8 @@ async def on_update(conn, m):
         return
     room.url = url
     room.platform = platform
-    await to_all(rooms_payload())
+    await to_room(room, {"type": "room_updated", "room": view(room, True)})
+    await to_lobby(rooms_payload())
 
 
 async def on_join(conn, m):
@@ -372,7 +394,7 @@ async def on_join(conn, m):
         if not fails_ok(peer_id) or not room_fails_ok(room_id):
             await join_error(conn, room_id, "too_many_attempts")
             return
-        code = str(m.get("code", ""))[:50]
+        code = clean(m.get("code"), 50)
         if not hmac.compare_digest(code.encode(), room.code.encode()):
             now = time.time()
             code_fails.setdefault(peer_id, []).append(now)
@@ -415,7 +437,7 @@ async def on_delete(conn, m):
         c = conns.get(pid)
         if c and c.room_id == room.id:
             c.room_id = None
-    await to_all(rooms_payload())
+    await to_lobby(rooms_payload())
 
 
 async def on_kick(conn, m):
@@ -555,50 +577,112 @@ async def health():
     return PlainTextResponse("ok")
 
 
-def is_public_host(host):
-    if not host:
-        return False
+def resolve_public_ip(u):
     try:
+        p = urlparse(u)
+        if p.scheme not in ("http", "https") or p.port not in (None, 80, 443):
+            return None
+        host = (p.hostname or "").lower()
+        if not host:
+            return None
         infos = socket.getaddrinfo(host, None)
-    except (socket.gaierror, UnicodeError):
-        return False
+    except (ValueError, socket.gaierror, UnicodeError):
+        return None
+    if not infos:
+        return None
+    chosen = None
     for info in infos:
         try:
             ip = ipaddress.ip_address(info[4][0].split("%")[0])
         except ValueError:
-            return False
+            return None
         mapped = getattr(ip, "ipv4_mapped", None)
         if mapped:
             ip = mapped
         if not ip.is_global:
-            return False
-    return True
+            return None
+        if chosen is None:
+            chosen = str(ip)
+    return chosen
 
 
-def is_public_url(u):
-    try:
-        p = urlparse(u)
-        if p.port not in (None, 80, 443):
-            return False
-        return is_public_host(p.hostname)
-    except ValueError:
-        return False
+class PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class PinnedHTTPHandler(HTTPHandler):
+    def __init__(self, pinned):
+        super().__init__()
+        self._pinned = pinned
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda host, **kw: PinnedHTTPConnection(host, pinned_ip=self._pinned[host.split(":")[0].lower()], **kw),
+            req,
+        )
+
+
+class PinnedHTTPSHandler(HTTPSHandler):
+    def __init__(self, pinned):
+        super().__init__()
+        self._pinned = pinned
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: PinnedHTTPSConnection(host, pinned_ip=self._pinned[host.split(":")[0].lower()], **kw),
+            req,
+        )
 
 
 class SafeRedirect(HTTPRedirectHandler):
+    def __init__(self, pinned):
+        super().__init__()
+        self._pinned = pinned
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not valid_url(newurl, "custom") or not is_public_url(newurl):
+        if not valid_url(newurl, "custom"):
             raise HTTPError(newurl, code, "blocked redirect", headers, fp)
+        ip = resolve_public_ip(newurl)
+        if not ip:
+            raise HTTPError(newurl, code, "blocked redirect", headers, fp)
+        host = (urlparse(newurl).hostname or "").lower()
+        self._pinned[host] = ip
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-opener = build_opener(SafeRedirect)
 extract_sem = asyncio.Semaphore(4)
 
 
+def _is_skipped_iframe(u):
+    host = (urlparse(u).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in IFRAME_SKIP_DOMAINS)
+
+
 def _extract_embed_or_stream(target: str):
-    if not is_public_url(target):
+    ip = resolve_public_ip(target)
+    if not ip:
         return None
+    host = (urlparse(target).hostname or "").lower()
+    pinned = {host: ip}
+    opener = build_opener(PinnedHTTPHandler(pinned), PinnedHTTPSHandler(pinned), SafeRedirect(pinned))
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     req = Request(target, headers={"User-Agent": ua, "Accept": "text/html,application/xhtml+xml,*/*"})
     with opener.open(req, timeout=12) as res:
@@ -614,8 +698,11 @@ def _extract_embed_or_stream(target: str):
             if not candidate or candidate.startswith(("javascript:", "data:", "about:")):
                 continue
             resolved = urljoin(base_url, candidate)
-            if resolved.startswith("https://") and resolved != base_url:
-                return {"url": resolved, "kind": "extracted"}
+            if not resolved.startswith("https://") or resolved == base_url:
+                continue
+            if pattern is IFRAME_SRC_RE and _is_skipped_iframe(resolved):
+                continue
+            return {"url": resolved, "kind": "extracted"}
     return None
 
 
