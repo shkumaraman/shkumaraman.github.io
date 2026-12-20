@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Female Voice Converter (Signalsmith)</title>
+<style>
+:root{--bg:#0a0a0a;--card:#121212;--panel:#18181b;--border:#27272a;--text:#f4f4f5;--muted:#a1a1aa;--accent:#ec4899;--danger:#ef4444}
+@media (prefers-color-scheme:light){:root:not([data-theme="dark"]){--bg:#fafafa;--card:#fff;--panel:#f4f4f5;--border:#e4e4e7;--text:#18181b;--muted:#71717a}}
+:root[data-theme="dark"]{--bg:#0a0a0a;--card:#121212;--panel:#18181b;--border:#27272a;--text:#f4f4f5;--muted:#a1a1aa}
+*{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,sans-serif}
+body{background:var(--bg);color:var(--text);min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:calc(16px + env(safe-area-inset-top,0px)) 16px calc(16px + env(safe-area-inset-bottom,0px))}
+.app{width:100%;max-width:440px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:24px}
+h1{font-size:1.25rem;margin-bottom:4px}
+.sub{font-size:.85rem;color:var(--muted);margin-bottom:20px}
+.row{display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+button,.fl{flex:1;min-width:130px;padding:12px;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-size:.9rem;font-weight:500;cursor:pointer;text-align:center;user-select:none}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.rec{background:var(--danger);border-color:var(--danger);color:#fff}
+button:disabled,.fl.disabled{opacity:.45;cursor:not-allowed;pointer-events:none}
+input[type=file]{display:none}
+.meter-wrap{display:flex;align-items:center;gap:10px;margin:8px 0 12px}
+.timer{font-size:.82rem;font-variant-numeric:tabular-nums;color:var(--danger);font-weight:600;min-width:44px}
+.bar{flex:1;height:6px;background:var(--panel);border:1px solid var(--border);border-radius:999px;overflow:hidden}
+.fill{height:100%;width:0%;background:var(--accent);transition:width .08s linear}
+.meter-wrap .fill{background:var(--danger)}
+.prog-wrap{margin:8px 0 12px}
+.st{font-size:.85rem;color:var(--muted);margin:10px 0;min-height:20px;line-height:1.4}
+audio{width:100%;margin-top:6px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>Female Voice Converter</h1>
+  <div class="sub">Record ya upload karo, baaki sab automatic.</div>
+  <div class="row">
+    <button id="rec" class="primary">Record Mic</button>
+    <label class="fl" id="fl" for="file">Upload Audio</label>
+    <input id="file" type="file" accept="audio/*">
+  </div>
+  <div class="meter-wrap" id="meterWrap" hidden>
+    <span class="timer" id="timer">00:00</span>
+    <div class="bar"><div class="fill" id="meterFill"></div></div>
+  </div>
+  <div class="prog-wrap" id="progWrap" hidden>
+    <div class="bar"><div class="fill" id="progFill"></div></div>
+  </div>
+  <div class="st" id="st">Mic se record karo ya audio file upload karo.</div>
+  <audio id="pl" controls hidden></audio>
+  <div class="row" style="margin-top:14px;margin-bottom:0">
+    <button id="dl" disabled>Download WAV</button>
+  </div>
+</div>
+<script type="module">
+import SignalsmithStretch from 'https://cdn.jsdelivr.net/npm/signalsmith-stretch@1.3.2/SignalsmithStretch.mjs';
+
+const $=id=>document.getElementById(id);
+const st=t=>$('st').textContent=t;
+
+const TARGET_F0=208;
+const MAX_FORMANT=1.17;
+const LEAD_SEC=0.35;
+const TAIL_SEC=0.25;
+
+let ac=null,convBlob=null,convUrl=null,mr=null,chunks=[],recording=false,busy=false;
+let meterRaf=0,recStart=0,recStream=null,recSource=null,recAnalyser=null;
+let worker=null,workerUrl=null;
+
+const ctx=()=>{
+  if(!ac)ac=new (window.AudioContext||window.webkitAudioContext)();
+  if(ac.state==='suspended')ac.resume();
+  return ac;
+};
+
+const pitchWorkerSrc=`
+function median(arr){
+  const a=[];
+  for(let i=0;i<arr.length;i++)if(arr[i]>0)a.push(arr[i]);
+  if(!a.length)return 0;
+  a.sort((p,q)=>p-q);
+  return a[a.length>>1];
+}
+
+function detectMedianF0(x,sr){
+  if(x.length<Math.max(1024,Math.floor(0.12*sr)))return {ok:false,reason:'short'};
+  const D=Math.max(1,Math.round(sr/11025)),dsr=sr/D,n=Math.floor(x.length/D),d=new Float32Array(n);
+  for(let i=0;i<n;i++){
+    let s=0;
+    for(let k=0;k<D;k++)s+=x[i*D+k];
+    d[i]=s/D;
+  }
+  const hd=Math.round(0.015*dsr),W=Math.round(0.032*dsr);
+  const minL=Math.max(2,Math.floor(dsr/420)),maxL=Math.ceil(dsr/68);
+  const F=Math.floor(n/hd),per=new Float32Array(F),cmnd=new Float32Array(maxL+2);
+  let gE=0;
+  for(let i=0;i<n;i++)gE+=d[i]*d[i];
+  gE/=Math.max(1,n);
+  for(let f=0;f<F;f++){
+    const a=f*hd-(W>>1);
+    if(a<0||a+W+maxL>=n)continue;
+    let e0=0;
+    for(let j=0;j<W;j++)e0+=d[a+j]*d[a+j];
+    if(e0/W<gE*0.035||e0/W<1e-8)continue;
+    cmnd[0]=1;
+    let runSum=0;
+    for(let l=1;l<=maxL;l++){
+      let s=0;
+      for(let j=0;j<W;j++){
+        const dv=d[a+j]-d[a+j+l];
+        s+=dv*dv;
+      }
+      runSum+=s;
+      cmnd[l]=runSum>1e-12?(s*l)/runSum:1;
+    }
+    let bestL=0;
+    for(let l=minL;l<maxL;l++){
+      if(cmnd[l]<0.16){
+        while(l+1<maxL&&cmnd[l+1]<cmnd[l])l++;
+        bestL=l;
+        break;
+      }
+    }
+    if(!bestL){
+      let bv=0.28;
+      for(let l=minL;l<maxL;l++){
+        if(cmnd[l]<bv&&cmnd[l]<=cmnd[l-1]&&cmnd[l]<=cmnd[l+1]){
+          bv=cmnd[l];
+          bestL=l;
+        }
+      }
+    }
+    if(!bestL)continue;
+    let lag=bestL;
+    if(bestL>1&&bestL<maxL){
+      const y0=cmnd[bestL-1],y1=cmnd[bestL],y2=cmnd[bestL+1];
+      const denom=2*(y0+y2-2*y1);
+      if(Math.abs(denom)>1e-12){
+        const delta=(y0-y2)/denom;
+        if(Math.abs(delta)<1)lag+=delta;
+      }
+    }
+    per[f]=lag;
+  }
+  const med=new Float32Array(F);
+  for(let f=0;f<F;f++){
+    if(!per[f])continue;
+    const w=[];
+    for(let k=-2;k<=2;k++){const v=per[f+k];if(v)w.push(v);}
+    w.sort((p,q)=>p-q);
+    med[f]=w[w.length>>1];
+  }
+  const mp=median(med);
+  if(!mp)return {ok:false,reason:'novoice'};
+  return {ok:true,f0:dsr/mp};
+}
+
+self.onmessage=e=>{
+  const {samples,sr}=e.data;
+  try{
+    self.postMessage(detectMedianF0(samples,sr));
+  }catch(err){
+    self.postMessage({ok:false,reason:'error',message:err.message});
+  }
+};
+`;
+
+function getWorker(){
+  if(!worker){
+    workerUrl=URL.createObjectURL(new Blob([pitchWorkerSrc],{type:'application/javascript'}));
+    worker=new Worker(workerUrl);
+  }
+  return worker;
+}
+
+function detectF0Worker(mono,sr){
+  return new Promise((resolve,reject)=>{
+    const w=getWorker();
+    w.onmessage=e=>resolve(e.data);
+    w.onerror=err=>reject(new Error(err.message||'Pitch worker error'));
+    const copy=mono.slice();
+    w.postMessage({samples:copy,sr},[copy.buffer]);
+  });
+}
+
+function setBusy(state){
+  busy=state;
+  $('rec').disabled=state;
+  $('fl').classList.toggle('disabled',state||recording);
+  $('file').disabled=state||recording;
+  $('dl').disabled=state||!convBlob;
+}
+
+function setProgress(v,show){
+  $('progWrap').hidden=!show;
+  $('progFill').style.width=Math.max(0,Math.min(100,Math.round(v*100)))+'%';
+}
+
+function toMono(b){
+  const n=b.length,o=new Float32Array(n),ch=b.numberOfChannels;
+  for(let c=0;c<ch;c++){
+    const d=b.getChannelData(c);
+    for(let i=0;i<n;i++)o[i]+=d[i]/ch;
+  }
+  let mean=0;
+  for(let i=0;i<n;i++)mean+=o[i];
+  mean/=Math.max(1,n);
+  for(let i=0;i<n;i++)o[i]-=mean;
+  return o;
+}
+
+function postProcess(y,sr){
+  let actSq=0,actCnt=0,allSq=0;
+  for(let i=0;i<y.length;i++){
+    if(!isFinite(y[i]))y[i]=0;
+    const v=y[i],sq=v*v;
+    allSq+=sq;
+    if(Math.abs(v)>0.01){actSq+=sq;actCnt++;}
+  }
+  const rms=actCnt>64?Math.sqrt(actSq/actCnt):Math.sqrt(allSq/Math.max(1,y.length));
+  const gain=rms>1e-5?Math.min(6.0,0.14/rms):1;
+  for(let i=0;i<y.length;i++){
+    const v=y[i]*gain,av=Math.abs(v);
+    if(av>0.75)y[i]=Math.sign(v)*(0.75+0.20*Math.tanh((av-0.75)/0.20));
+    else y[i]=v;
+  }
+  const fLen=Math.min(Math.floor(sr*0.01),y.length>>1);
+  for(let i=0;i<fLen;i++){
+    const g=i/fLen;
+    y[i]*=g;
+    y[y.length-1-i]*=g;
+  }
+  return y;
+}
+
+async function renderSignalsmith(mono,sr,detectedF0){
+  const P=Math.min(2.15,Math.max(1,TARGET_F0/detectedF0));
+  const semitones=12*Math.log2(P);
+  const formantRatio=1+(MAX_FORMANT-1)*Math.min(1,(P-1)/0.32);
+  const formantSemitones=12*Math.log2(formantRatio);
+  const dur=mono.length/sr;
+  const totalFrames=mono.length+Math.ceil((LEAD_SEC+TAIL_SEC)*sr);
+  const oc=new OfflineAudioContext(1,totalFrames,sr);
+  if(!oc.audioWorklet)throw new Error('AudioWorklet support nahi hai. HTTPS ya localhost par kholo.');
+  const stretch=await SignalsmithStretch(oc,{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[1]});
+  setProgress(0.45,true);
+  await stretch.addBuffers([mono]);
+  const lat=typeof stretch.latency==='function'?stretch.latency():0.12;
+  const startAt=Math.min(LEAD_SEC,Math.max(0.15,lat+0.05));
+  stretch.schedule({
+    output:startAt,
+    active:true,
+    input:0,
+    rate:1,
+    semitones,
+    formantSemitones,
+    formantCompensation:true,
+    formantBaseHz:Math.max(70,Math.min(350,detectedF0)),
+    tonalityHz:8000
+  });
+  stretch.schedule({output:startAt+dur,active:false});
+  const hp=oc.createBiquadFilter();
+  hp.type='highpass';hp.frequency.value=120;hp.Q.value=0.7;
+  const ls=oc.createBiquadFilter();
+  ls.type='lowshelf';ls.frequency.value=250;ls.gain.value=-4.0;
+  const body=oc.createBiquadFilter();
+  body.type='peaking';body.frequency.value=1100;body.Q.value=0.9;body.gain.value=1.2;
+  const pk=oc.createBiquadFilter();
+  pk.type='peaking';pk.frequency.value=3200;pk.Q.value=1.0;pk.gain.value=2.0;
+  const ds=oc.createBiquadFilter();
+  ds.type='peaking';ds.frequency.value=5800;ds.Q.value=1.6;ds.gain.value=-3.2;
+  const hs=oc.createBiquadFilter();
+  hs.type='highshelf';hs.frequency.value=8000;hs.gain.value=1.2;
+  const lp=oc.createBiquadFilter();
+  lp.type='lowpass';lp.frequency.value=10500;lp.Q.value=0.65;
+  const cp=oc.createDynamicsCompressor();
+  cp.threshold.value=-19;cp.ratio.value=2.6;cp.attack.value=0.004;cp.release.value=0.12;
+  stretch.connect(hp);hp.connect(ls);ls.connect(body);body.connect(pk);pk.connect(ds);ds.connect(hs);hs.connect(lp);lp.connect(cp);cp.connect(oc.destination);
+  setProgress(0.65,true);
+  const rendered=await oc.startRendering();
+  setProgress(0.92,true);
+  const full=rendered.getChannelData(0);
+  const startIdx=Math.min(full.length,Math.round(startAt*sr));
+  const endIdx=Math.min(full.length,startIdx+mono.length);
+  return postProcess(full.slice(startIdx,endIdx),sr);
+}
+
+function wav(s,sr){
+  const bf=new ArrayBuffer(44+s.length*2),v=new DataView(bf);
+  const w=(o,t)=>{for(let i=0;i<t.length;i++)v.setUint8(o+i,t.charCodeAt(i));};
+  w(0,'RIFF');v.setUint32(4,36+s.length*2,true);w(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,sr,true);v.setUint32(28,sr*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,s.length*2,true);
+  for(let i=0,o=44;i<s.length;i++,o+=2){
+    const c=Math.max(-1,Math.min(1,s[i]));
+    v.setInt16(o,c<0?c*32768:c*32767,true);
+  }
+  return new Blob([v],{type:'audio/wav'});
+}
+
+async function run(buf){
+  setBusy(true);
+  setProgress(0.08,true);
+  try{
+    st('Female voice ban rahi hai... thoda ruko.');
+    const sr=buf.sampleRate;
+    const mono=toMono(buf);
+    const det=await detectF0Worker(mono,sr);
+    if(!det.ok){
+      if(det.reason==='short')st('Audio bahut chhota hai. Kam se kam 1 second bolo.');
+      else if(det.reason==='novoice')st('Awaaz detect nahi hui. Thoda saaf aur zor se bolo.');
+      else st('Error: '+(det.message||'Pitch detection failed'));
+      setProgress(0,false);
+      return;
+    }
+    setProgress(0.30,true);
+    const fin=await renderSignalsmith(mono,sr,det.f0);
+    setProgress(1,true);
+    if(convUrl)URL.revokeObjectURL(convUrl);
+    convBlob=wav(fin,sr);
+    convUrl=URL.createObjectURL(convBlob);
+    const pl=$('pl');
+    pl.src=convUrl;
+    pl.hidden=false;
+    pl.play().catch(()=>{});
+    st('Ho gaya! Dobara try karna ho to naya record ya upload karo.');
+  }catch(e){
+    st('Error: '+e.message);
+  }finally{
+    setTimeout(()=>setProgress(0,false),350);
+    setBusy(false);
+  }
+}
+
+function stopMeter(){
+  if(meterRaf){cancelAnimationFrame(meterRaf);meterRaf=0;}
+  if(recSource){try{recSource.disconnect();}catch(_){}recSource=null;}
+  recAnalyser=null;
+  $('meterWrap').hidden=true;
+  $('meterFill').style.width='0%';
+}
+
+function startMeter(stream){
+  const c=ctx();
+  recSource=c.createMediaStreamSource(stream);
+  recAnalyser=c.createAnalyser();
+  recAnalyser.fftSize=512;
+  recSource.connect(recAnalyser);
+  const data=new Uint8Array(recAnalyser.fftSize);
+  recStart=Date.now();
+  $('meterWrap').hidden=false;
+  const tick=()=>{
+    if(!recording)return;
+    const sec=Math.floor((Date.now()-recStart)/1000);
+    const mm=String(Math.floor(sec/60)).padStart(2,'0');
+    const ss=String(sec%60).padStart(2,'0');
+    $('timer').textContent=mm+':'+ss;
+    recAnalyser.getByteTimeDomainData(data);
+    let sum=0;
+    for(let i=0;i<data.length;i++){const v=(data[i]-128)/128;sum+=v*v;}
+    const rms=Math.sqrt(sum/data.length);
+    $('meterFill').style.width=Math.min(100,Math.round(rms*260))+'%';
+    meterRaf=requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+function resetRecUI(){
+  recording=false;
+  stopMeter();
+  $('rec').textContent='Record Mic';
+  $('rec').classList.remove('rec');
+  $('fl').classList.toggle('disabled',busy);
+  $('file').disabled=busy;
+}
+
+$('rec').onclick=async()=>{
+  if(busy)return;
+  if(!recording){
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+      st('Mic access ke liye HTTPS ya localhost zaroori hai.');
+      return;
+    }
+    if(typeof MediaRecorder==='undefined'){
+      st('Is browser me mic recording supported nahi hai. File upload karo.');
+      return;
+    }
+    try{
+      ctx();
+      recStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:true,autoGainControl:false}});
+      chunks=[];
+      const mime=MediaRecorder.isTypeSupported('audio/webm;codecs=opus')?'audio/webm;codecs=opus':(MediaRecorder.isTypeSupported('audio/mp4')?'audio/mp4':'');
+      mr=mime?new MediaRecorder(recStream,{mimeType:mime}):new MediaRecorder(recStream);
+      mr.ondataavailable=e=>{if(e.data&&e.data.size>0)chunks.push(e.data);};
+      mr.onerror=()=>{
+        if(recStream){recStream.getTracks().forEach(t=>t.stop());recStream=null;}
+        resetRecUI();
+        st('Recording me error aaya. Dobara try karo.');
+      };
+      mr.onstop=async()=>{
+        if(recStream){recStream.getTracks().forEach(t=>t.stop());recStream=null;}
+        resetRecUI();
+        try{
+          if(!chunks.length){st('Koi audio record nahi hua. Thodi der bolkar stop karo.');return;}
+          const type=(chunks[0]&&chunks[0].type)||mr.mimeType||'audio/webm';
+          const recBlob=new Blob(chunks,{type});
+          if(recBlob.size<100){st('Recording bahut chhoti thi. Dobara try karo.');return;}
+          st('Recording decode ho rahi hai...');
+          const ab=await recBlob.arrayBuffer();
+          const decoded=await ctx().decodeAudioData(ab);
+          await run(decoded);
+        }catch(err){
+          st('Recording decode nahi ho payi: '+err.message);
+        }
+      };
+      mr.start(250);
+      recording=true;
+      $('rec').textContent='Stop Recording';
+      $('rec').classList.add('rec');
+      $('fl').classList.add('disabled');
+      $('file').disabled=true;
+      startMeter(recStream);
+      st('Recording chal rahi hai... bolo!');
+    }catch(e){
+      if(recStream){recStream.getTracks().forEach(t=>t.stop());recStream=null;}
+      resetRecUI();
+      st('Mic permission nahi mili: '+e.message);
+    }
+  }else{
+    try{if(mr&&mr.state!=='inactive')mr.stop();}catch(_){resetRecUI();}
+  }
+};
+
+$('file').onchange=async e=>{
+  const f=e.target.files[0];
+  e.target.value='';
+  if(!f||busy||recording)return;
+  setBusy(true);
+  try{
+    st('File decode ho rahi hai...');
+    const ab=await f.arrayBuffer();
+    const decoded=await ctx().decodeAudioData(ab);
+    setBusy(false);
+    await run(decoded);
+  }catch(err){
+    setBusy(false);
+    st('File decode error: '+err.message);
+  }
+};
+
+$('dl').onclick=()=>{
+  if(!convBlob||!convUrl)return;
+  const a=document.createElement('a');
+  a.href=convUrl;
+  a.download='female-voice-signalsmith.wav';
+  a.click();
+};
+</script>
+</body>
+</html>
