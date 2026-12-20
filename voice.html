@@ -67,7 +67,16 @@ const $=id=>document.getElementById(id);
 const st=t=>$('st').textContent=t;
 
 const MAX_SEC=120;
-const CFG={targetF0:210,maxFormant:1.16,intonation:0.15,lowCut:120,chestCut:-4.0,airGain:1.2};
+const CFG={
+  minTargetF0:190,
+  maxTargetF0:225,
+  minFormant:1.15,
+  maxFormant:1.21,
+  intonation:0.15,
+  lowCut:120,
+  chestCut:-4.0,
+  airGain:1.2
+};
 
 let activeAudio='converted';
 let ac=null,origUrl=null,convBlob=null,convUrl=null;
@@ -280,8 +289,13 @@ function convert(x0,sr,cfg){
   const p0=detectYIN(clean0,sr,0.025,0,0.20),mp=median(p0.per);
   if(!mp)return {ok:false,reason:'novoice'};
   const detectedF0=sr/mp;
-  const P=Math.min(2.25,Math.max(1,cfg.targetF0/detectedF0));
-  const f=1+(cfg.maxFormant-1)*Math.min(1,Math.max(0,(P-1)/0.30));
+  const normPitch=Math.min(1,Math.max(0,(detectedF0-90)/70));
+  const targetF0=cfg.minTargetF0+normPitch*(cfg.maxTargetF0-cfg.minTargetF0);
+  const P=Math.min(2.15,Math.max(1,targetF0/detectedF0));
+  const desiredFormant=cfg.maxFormant-normPitch*(cfg.maxFormant-cfg.minFormant);
+  const shiftWeight=Math.min(1,Math.max(0,(P-1)/0.25));
+  const f=1+(desiredFormant-1)*shiftWeight;
+  const inton=cfg.intonation*shiftWeight;
   let x=clean0;
   if(f>1.005){
     const aa=biquadZeroPhase(clean0,sr,(0.42*sr)/f,'lowpass');
@@ -333,7 +347,7 @@ function convert(x0,sr,cfg){
     while(j+1<marks.length&&marks[j+1].t<=ta)j++;
     const k=(j+1<marks.length&&marks[j+1].t-ta<ta-marks[j].t)?j+1:j,mk=marks[k],T=mk.T;
     let targetBeta=1;
-    if(mk.v)targetBeta=Math.min(2.35,Math.max(0.85,(P/f)*Math.pow(meanPer/T,cfg.intonation)));
+    if(mk.v)targetBeta=Math.min(2.35,Math.max(0.85,(P/f)*Math.pow(meanPer/T,inton)));
     const beta=prevBeta*0.35+targetBeta*0.65;
     prevBeta=beta;
     const step=Math.max(1,T/beta);
@@ -357,14 +371,14 @@ function convert(x0,sr,cfg){
   }
   applyFades(res,sr);
   self.postMessage({type:'progress',value:0.96});
-  return {ok:true,samples:res,detectedF0,outputF0:detectedF0*P};
+  return {ok:true,samples:res,detectedF0,outputF0:detectedF0*P,formant:f};
 }
 
 self.onmessage=e=>{
   const {samples,sr,cfg}=e.data;
   try{
     const r=convert(samples,sr,cfg);
-    if(r.ok)self.postMessage({type:'done',ok:true,samples:r.samples,detectedF0:r.detectedF0,outputF0:r.outputF0},[r.samples.buffer]);
+    if(r.ok)self.postMessage({type:'done',ok:true,samples:r.samples,detectedF0:r.detectedF0,outputF0:r.outputF0,formant:r.formant},[r.samples.buffer]);
     else self.postMessage({type:'done',ok:false,reason:r.reason});
   }catch(err){
     self.postMessage({type:'done',ok:false,reason:'error',message:err.message});
@@ -554,7 +568,7 @@ async function run(buf){
     convUrl=URL.createObjectURL(convBlob);
     $('playerWrap').hidden=false;
     setPlayerSource('converted',true);
-    st('Done ('+Math.round(res.detectedF0)+' Hz → '+Math.round(res.outputF0)+' Hz). Compare with the original or download WAV.');
+    st('Done ('+Math.round(res.detectedF0)+' Hz → '+Math.round(res.outputF0)+' Hz, Formant '+res.formant.toFixed(2)+'x). Compare with the original or download WAV.');
   }catch(e){
     st('Error: '+e.message);
   }finally{
