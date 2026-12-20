@@ -73,8 +73,12 @@ const CFG={
   minFormant:1.15,
   maxFormant:1.21,
   intonation:0.15,
-  lowCut:120,
-  chestCut:-4.0,
+  lowCut:150,
+  warmthFreq:200,
+  warmthGain:1.5,
+  mudFreq:360,
+  mudGain:-3.0,
+  presenceGain:0.8,
   airGain:1.2
 };
 
@@ -354,7 +358,8 @@ function convert(x0,sr,cfg){
     const H=Math.max(T,Math.ceil(step*1.02));
     const len=2*H,base=Math.round(pos)-H;
     const jitter=mk.v?0:Math.round((Math.random()-0.5)*T*0.22);
-    const s0=mk.t+jitter-H;
+    const center=mk.v?mk.t:Math.round(ta);
+    const s0=center+jitter-H;
     for(let i=0;i<len;i++){
       const s=s0+i,d=base+i;
       if(s<0||s>=N||d<0||d>=out.length)continue;
@@ -385,6 +390,11 @@ self.onmessage=e=>{
   }
 };
 `;
+
+function resetWorker(){
+  if(worker){try{worker.terminate();}catch(_){}worker=null;}
+  if(workerUrl){URL.revokeObjectURL(workerUrl);workerUrl=null;}
+}
 
 function getWorker(){
   if(!worker){
@@ -460,7 +470,10 @@ function runWorkerDSP(mono,sr){
       if(d.type==='progress')setProgress(d.value,true);
       else if(d.type==='done')resolve(d);
     };
-    w.onerror=err=>reject(new Error(err.message||'Worker error'));
+    w.onerror=err=>{
+      resetWorker();
+      reject(new Error(err.message||'Worker error'));
+    };
     w.postMessage({samples:mono,sr,cfg:CFG},[mono.buffer]);
   });
 }
@@ -475,12 +488,14 @@ async function finish(samples,sr){
   src.buffer=b;
   const hp=oc.createBiquadFilter();
   hp.type='highpass';hp.frequency.value=CFG.lowCut;hp.Q.value=0.7;
-  const ls=oc.createBiquadFilter();
-  ls.type='lowshelf';ls.frequency.value=240;ls.gain.value=CFG.chestCut;
+  const warm=oc.createBiquadFilter();
+  warm.type='peaking';warm.frequency.value=CFG.warmthFreq;warm.Q.value=1.1;warm.gain.value=CFG.warmthGain;
+  const mud=oc.createBiquadFilter();
+  mud.type='peaking';mud.frequency.value=CFG.mudFreq;mud.Q.value=1.4;mud.gain.value=CFG.mudGain;
   const body=oc.createBiquadFilter();
   body.type='peaking';body.frequency.value=1150;body.Q.value=0.9;body.gain.value=1.0;
   const pk=oc.createBiquadFilter();
-  pk.type='peaking';pk.frequency.value=3100;pk.Q.value=1.0;pk.gain.value=1.8;
+  pk.type='peaking';pk.frequency.value=3100;pk.Q.value=1.0;pk.gain.value=CFG.presenceGain;
   const ds=oc.createBiquadFilter();
   ds.type='peaking';ds.frequency.value=5800;ds.Q.value=1.8;ds.gain.value=-3.8;
   const hs=oc.createBiquadFilter();
@@ -489,7 +504,7 @@ async function finish(samples,sr){
   lp.type='lowpass';lp.frequency.value=10200;lp.Q.value=0.7;
   const cp=oc.createDynamicsCompressor();
   cp.threshold.value=-20;cp.ratio.value=2.4;cp.attack.value=0.005;cp.release.value=0.14;
-  src.connect(hp);hp.connect(ls);ls.connect(body);body.connect(pk);pk.connect(ds);ds.connect(hs);hs.connect(lp);lp.connect(cp);cp.connect(oc.destination);
+  src.connect(hp);hp.connect(warm);warm.connect(mud);mud.connect(body);body.connect(pk);pk.connect(ds);ds.connect(hs);hs.connect(lp);lp.connect(cp);cp.connect(oc.destination);
   src.start();
   const y=(await oc.startRendering()).getChannelData(0).slice();
   let actSq=0,actCnt=0,allSq=0;
@@ -652,7 +667,7 @@ $('rec').onclick=async()=>{
     }
     try{
       ctx();
-      recStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:true,autoGainControl:false}});
+      recStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
       chunks=[];
       const mime=pickMime();
       mr=mime?new MediaRecorder(recStream,{mimeType:mime}):new MediaRecorder(recStream);
@@ -665,16 +680,19 @@ $('rec').onclick=async()=>{
       mr.onstop=async()=>{
         if(recStream){recStream.getTracks().forEach(t=>t.stop());recStream=null;}
         resetRecUI();
+        if(!chunks.length){st('No audio was captured. Speak briefly before stopping.');return;}
+        const type=(chunks[0]&&chunks[0].type)||mr.mimeType||'audio/webm';
+        const recBlob=new Blob(chunks,{type});
+        if(recBlob.size<100){st('Recording was too short. Please try again.');return;}
+        setBusy(true);
         try{
-          if(!chunks.length){st('No audio was captured. Speak briefly before stopping.');return;}
-          const type=(chunks[0]&&chunks[0].type)||mr.mimeType||'audio/webm';
-          const recBlob=new Blob(chunks,{type});
-          if(recBlob.size<100){st('Recording was too short. Please try again.');return;}
           st('Decoding recording...');
           const ab=await recBlob.arrayBuffer();
           const decoded=await ctx().decodeAudioData(ab);
+          setBusy(false);
           await run(decoded);
         }catch(err){
+          setBusy(false);
           st('Failed to decode recording: '+err.message);
         }
       };
@@ -723,8 +741,7 @@ $('dl').onclick=()=>{
 
 window.addEventListener('pagehide',()=>{
   if(recStream)recStream.getTracks().forEach(t=>t.stop());
-  if(worker)worker.terminate();
-  if(workerUrl)URL.revokeObjectURL(workerUrl);
+  resetWorker();
   if(origUrl)URL.revokeObjectURL(origUrl);
   if(convUrl)URL.revokeObjectURL(convUrl);
 });
