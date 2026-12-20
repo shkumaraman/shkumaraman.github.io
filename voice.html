@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Female Voice Converter (Signalsmith)</title>
+<title>Female Voice Converter</title>
 <style>
 :root{--bg:#0a0a0a;--card:#121212;--panel:#18181b;--border:#27272a;--text:#f4f4f5;--muted:#a1a1aa;--accent:#ec4899;--danger:#ef4444}
 @media (prefers-color-scheme:light){:root:not([data-theme="dark"]){--bg:#fafafa;--card:#fff;--panel:#f4f4f5;--border:#e4e4e7;--text:#18181b;--muted:#71717a}}
@@ -25,7 +25,7 @@ input[type=file]{display:none}
 .fill{height:100%;width:0%;background:var(--accent);transition:width .08s linear}
 .meter-wrap .fill{background:var(--danger)}
 .prog-wrap{margin:8px 0 12px}
-.st{font-size:.85rem;color:var(--muted);margin:10px 0;min-height:20px;line-height:1.4}
+.st{font-size:.85rem;color:var(--muted);margin:10px 0;min-height:20px;line-height:1.4;word-break:break-word}
 audio{width:100%;margin-top:6px}
 [hidden]{display:none!important}
 </style>
@@ -52,20 +52,25 @@ audio{width:100%;margin-top:6px}
     <button id="dl" disabled>Download WAV</button>
   </div>
 </div>
-<script type="module">
-import SignalsmithStretch from 'https://cdn.jsdelivr.net/npm/signalsmith-stretch@1.3.2/SignalsmithStretch.mjs';
-
+<script>
 const $=id=>document.getElementById(id);
 const st=t=>$('st').textContent=t;
 
-const TARGET_F0=208;
-const MAX_FORMANT=1.17;
+window.addEventListener('error',e=>st('JS Error: '+e.message));
+window.addEventListener('unhandledrejection',e=>st('Error: '+(e.reason&&e.reason.message?e.reason.message:e.reason)));
+
+const CFG={targetF0:208,maxFormant:1.17,intonation:0.16,breathMix:0.014};
 const LEAD_SEC=0.35;
 const TAIL_SEC=0.25;
+const SS_URLS=[
+  'https://cdn.jsdelivr.net/npm/signalsmith-stretch/SignalsmithStretch.mjs',
+  'https://unpkg.com/signalsmith-stretch/SignalsmithStretch.mjs',
+  'https://cdn.jsdelivr.net/npm/signalsmith-stretch/+esm'
+];
 
 let ac=null,convBlob=null,convUrl=null,mr=null,chunks=[],recording=false,busy=false;
 let meterRaf=0,recStart=0,recStream=null,recSource=null,recAnalyser=null;
-let worker=null,workerUrl=null;
+let worker=null,workerUrl=null,ssFactory=null;
 
 const ctx=()=>{
   if(!ac)ac=new (window.AudioContext||window.webkitAudioContext)();
@@ -73,7 +78,7 @@ const ctx=()=>{
   return ac;
 };
 
-const pitchWorkerSrc=`
+const workerSrc=`
 function median(arr){
   const a=[];
   for(let i=0;i<arr.length;i++)if(arr[i]>0)a.push(arr[i]);
@@ -82,21 +87,63 @@ function median(arr){
   return a[a.length>>1];
 }
 
-function detectMedianF0(x,sr){
-  if(x.length<Math.max(1024,Math.floor(0.12*sr)))return {ok:false,reason:'short'};
+function lowpassZeroPhase(x,sr,fc){
+  const n=x.length;
+  if(fc>=sr*0.49||n<8)return x;
+  const w0=2*Math.PI*fc/sr,c=Math.cos(w0),s=Math.sin(w0),alpha=s/Math.SQRT2;
+  const a0=1+alpha,b0=((1-c)*0.5)/a0,b1=(1-c)/a0,b2=b0,a1=(-2*c)/a0,a2=(1-alpha)/a0;
+  const tmp=new Float32Array(n);
+  let x1=0,x2=0,y1=0,y2=0;
+  for(let i=0;i<n;i++){
+    const x0=x[i];
+    const y0=b0*x0+b1*x1+b2*x2-a1*y1-a2*y2;
+    tmp[i]=y0;
+    x2=x1;x1=x0;y2=y1;y1=y0;
+  }
+  const out=new Float32Array(n);
+  x1=0;x2=0;y1=0;y2=0;
+  for(let i=n-1;i>=0;i--){
+    const x0=tmp[i];
+    const y0=b0*x0+b1*x1+b2*x2-a1*y1-a2*y2;
+    out[i]=y0;
+    x2=x1;x1=x0;y2=y1;y1=y0;
+  }
+  return out;
+}
+
+function resample(x,f){
+  if(x.length<4||f<=0)return new Float32Array(0);
+  const n=Math.floor((x.length-3)/f);
+  if(n<=0)return new Float32Array(0);
+  const y=new Float32Array(n);
+  for(let i=0;i<n;i++){
+    const p=i*f+1,k=p|0,r=p-k,a=x[k-1],b=x[k],c=x[k+1],d=x[k+2];
+    y[i]=b+0.5*r*(c-a+r*(2*a-5*b+4*c-d+r*(3*(b-c)+d-a)));
+  }
+  return y;
+}
+
+function detectYIN(x,sr,pStart,pSpan,fast){
   const D=Math.max(1,Math.round(sr/11025)),dsr=sr/D,n=Math.floor(x.length/D),d=new Float32Array(n);
   for(let i=0;i<n;i++){
     let s=0;
     for(let k=0;k<D;k++)s+=x[i*D+k];
     d[i]=s/D;
   }
-  const hd=Math.round(0.015*dsr),W=Math.round(0.032*dsr);
+  const stepSec=fast?0.015:0.01;
+  const hop=Math.round(stepSec*sr),hd=Math.round(stepSec*dsr),W=Math.round(0.032*dsr);
   const minL=Math.max(2,Math.floor(dsr/420)),maxL=Math.ceil(dsr/68);
-  const F=Math.floor(n/hd),per=new Float32Array(F),cmnd=new Float32Array(maxL+2);
+  const F=Math.floor(x.length/hop),per=new Float32Array(F),cmnd=new Float32Array(maxL+2);
   let gE=0;
   for(let i=0;i<n;i++)gE+=d[i]*d[i];
   gE/=Math.max(1,n);
+  const Wf=Math.round(0.025*sr);
+  let lastReport=0;
   for(let f=0;f<F;f++){
+    if(pSpan>0&&f-lastReport>40){
+      lastReport=f;
+      self.postMessage({type:'progress',value:pStart+(f/Math.max(1,F))*pSpan});
+    }
     const a=f*hd-(W>>1);
     if(a<0||a+W+maxL>=n)continue;
     let e0=0;
@@ -140,7 +187,23 @@ function detectMedianF0(x,sr){
         if(Math.abs(delta)<1)lag+=delta;
       }
     }
-    per[f]=lag;
+    let fullLag=lag*D;
+    if(!fast&&D>1){
+      const a2=f*hop-(Wf>>1),center=Math.round(fullLag),lo=Math.max(8,center-D-1),hi=center+D+1;
+      if(a2>=0&&a2+Wf+hi<x.length){
+        let bl=center,bv=Infinity;
+        for(let l=lo;l<=hi;l++){
+          let s=0;
+          for(let j=0;j<Wf;j++){
+            const dv=x[a2+j]-x[a2+j+l];
+            s+=dv*dv;
+          }
+          if(s<bv){bv=s;bl=l;}
+        }
+        fullLag=bl;
+      }
+    }
+    per[f]=fullLag;
   }
   const med=new Float32Array(F);
   for(let f=0;f<F;f++){
@@ -150,37 +213,186 @@ function detectMedianF0(x,sr){
     w.sort((p,q)=>p-q);
     med[f]=w[w.length>>1];
   }
-  const mp=median(med);
-  if(!mp)return {ok:false,reason:'novoice'};
-  return {ok:true,f0:dsr/mp};
+  const ref=median(med);
+  if(ref>0){
+    for(let f=0;f<F;f++){
+      const v=med[f];
+      if(!v)continue;
+      if(v>ref*1.75&&Math.abs(v*0.5-ref)<ref*0.25)med[f]=v*0.5;
+      else if(v<ref*0.58&&Math.abs(v*2-ref)<ref*0.25)med[f]=v*2;
+      else if(v>ref*1.85||v<ref*0.52)med[f]=0;
+    }
+  }
+  const sm=new Float32Array(F);
+  for(let f=0;f<F;f++){
+    if(!med[f])continue;
+    let q=0,c=0;
+    for(let k=-2;k<=2;k++){const v=med[f+k];if(v){q+=v;c++;}}
+    sm[f]=q/c;
+  }
+  return {per:sm,hop};
+}
+
+function dominantPolarity(x){
+  let p=0,n=0;
+  for(let i=0;i<x.length;i++){
+    if(x[i]>0)p+=x[i]*x[i];
+    else n+=x[i]*x[i];
+  }
+  return p>=n?1:-1;
+}
+
+function convertFallback(x0,sr,cfg,detectedF0){
+  const mp=sr/detectedF0;
+  const P=Math.min(2.15,Math.max(1,cfg.targetF0/detectedF0));
+  const f=1+(cfg.maxFormant-1)*Math.min(1,(P-1)/0.32);
+  const srcForResample=f>1.01?lowpassZeroPhase(x0,sr,(0.45*sr)/f):x0;
+  const x=resample(srcForResample,f);
+  if(x.length<512)return {ok:false,reason:'short'};
+  const pol=dominantPolarity(x);
+  const {per,hop}=detectYIN(x,sr,0.35,0.35,false),meanPer=mp/f;
+  const N=x.length,uv=Math.round(0.0075*sr);
+  const marks=[];
+  let t=0,prevVoiced=false,lastT=meanPer;
+  while(t<N){
+    const idx=Math.min(per.length-1,Math.round(t/hop));
+    const voiced=!!per[idx];
+    let T=voiced?per[idx]:uv;
+    if(voiced){
+      if(prevVoiced){
+        T=Math.max(lastT*0.78,Math.min(lastT*1.28,T));
+        lastT=lastT*0.35+T*0.65;
+      }else{
+        lastT=T;
+      }
+    }
+    T=Math.max(8,Math.round(T));
+    let mk=t;
+    if(voiced){
+      const span=prevVoiced?0.22:0.5;
+      const lo=Math.max(0,Math.round(t-T*span)),hi=Math.min(N-1,Math.round(t+T*span));
+      let bv=-1e9;
+      for(let i=lo;i<=hi;i++){
+        const val=x[i]*pol;
+        if(val>bv){bv=val;mk=i;}
+      }
+    }
+    marks.push({t:mk,T:T,v:voiced});
+    prevVoiced=voiced;
+    t=Math.max(t+4,mk+T);
+  }
+  const M=Math.ceil(N*f),pad=Math.max(4096,Math.ceil(sr*0.05));
+  const out=new Float32Array(M+pad),ws=new Float32Array(M+pad);
+  let pos=0,j=0,prevBeta=1,lastNoise=0,uvFlip=0,lastProg=0;
+  while(pos<M){
+    if(pos-lastProg>M*0.04){
+      lastProg=pos;
+      self.postMessage({type:'progress',value:0.70+(pos/M)*0.25});
+    }
+    const ta=pos/f;
+    while(j+1<marks.length&&marks[j+1].t<=ta)j++;
+    const k=(j+1<marks.length&&marks[j+1].t-ta<ta-marks[j].t)?j+1:j,mk=marks[k],T=mk.T;
+    let targetBeta=1;
+    if(mk.v)targetBeta=Math.min(2.35,Math.max(0.82,(P/f)*Math.pow(meanPer/T,cfg.intonation)));
+    const beta=prevBeta*0.3+targetBeta*0.7;
+    prevBeta=beta;
+    const len=2*T,base=Math.round(pos)-T;
+    const jitter=mk.v?0:Math.round((Math.random()-0.5)*T*0.9);
+    const s0=mk.t+jitter-T;
+    const rev=!mk.v&&(uvFlip^=1);
+    let localPeak=0;
+    if(mk.v&&cfg.breathMix>0){
+      for(let i=0;i<len;i++){
+        const s=s0+i;
+        if(s>=0&&s<N){
+          const av=Math.abs(x[s]);
+          if(av>localPeak)localPeak=av;
+        }
+      }
+    }
+    for(let i=0;i<len;i++){
+      const s=rev?(s0+len-1-i):(s0+i),d=base+i;
+      if(s<0||s>=N||d<0||d>=out.length)continue;
+      const wv=0.5-0.5*Math.cos(2*Math.PI*i/len);
+      let val=x[s];
+      if(mk.v&&cfg.breathMix>0){
+        const wn=Math.random()*2-1;
+        const hp=wn-lastNoise*0.86;
+        lastNoise=wn;
+        val+=hp*localPeak*cfg.breathMix;
+      }
+      out[d]+=val*wv;
+      ws[d]+=wv;
+    }
+    pos+=Math.max(1,T/beta);
+  }
+  const res=new Float32Array(M);
+  for(let i=0;i<M;i++){
+    const v=out[i]/Math.max(ws[i],0.65);
+    res[i]=isFinite(v)?v:0;
+  }
+  return {ok:true,samples:res};
 }
 
 self.onmessage=e=>{
-  const {samples,sr}=e.data;
+  const {mode,samples,sr,cfg,f0}=e.data;
   try{
-    self.postMessage(detectMedianF0(samples,sr));
+    if(mode==='f0'){
+      if(samples.length<Math.max(1024,Math.floor(0.12*sr))){
+        self.postMessage({type:'done',ok:false,reason:'short'});
+        return;
+      }
+      const p0=detectYIN(samples,sr,0.05,0.22,true),mp=median(p0.per);
+      if(!mp){
+        self.postMessage({type:'done',ok:false,reason:'novoice'});
+        return;
+      }
+      self.postMessage({type:'done',ok:true,f0:sr/mp});
+    }else{
+      const r=convertFallback(samples,sr,cfg,f0);
+      if(r.ok)self.postMessage({type:'done',ok:true,samples:r.samples},[r.samples.buffer]);
+      else self.postMessage({type:'done',ok:false,reason:r.reason});
+    }
   }catch(err){
-    self.postMessage({ok:false,reason:'error',message:err.message});
+    self.postMessage({type:'done',ok:false,reason:'error',message:err.message});
   }
 };
 `;
 
 function getWorker(){
   if(!worker){
-    workerUrl=URL.createObjectURL(new Blob([pitchWorkerSrc],{type:'application/javascript'}));
+    workerUrl=URL.createObjectURL(new Blob([workerSrc],{type:'application/javascript'}));
     worker=new Worker(workerUrl);
   }
   return worker;
 }
 
-function detectF0Worker(mono,sr){
+function runWorker(payload,transfer){
   return new Promise((resolve,reject)=>{
     const w=getWorker();
-    w.onmessage=e=>resolve(e.data);
-    w.onerror=err=>reject(new Error(err.message||'Pitch worker error'));
-    const copy=mono.slice();
-    w.postMessage({samples:copy,sr},[copy.buffer]);
+    w.onmessage=e=>{
+      const d=e.data;
+      if(d.type==='progress')setProgress(d.value,true);
+      else if(d.type==='done')resolve(d);
+    };
+    w.onerror=err=>reject(new Error(err.message||'Worker error'));
+    w.postMessage(payload,transfer||[]);
   });
+}
+
+async function loadSignalsmith(){
+  if(ssFactory)return ssFactory;
+  let lastErr='';
+  for(const url of SS_URLS){
+    try{
+      const mod=await import(url);
+      const fn=mod&&(mod.default||mod.SignalsmithStretch||mod);
+      if(typeof fn==='function'){ssFactory=fn;return fn;}
+    }catch(e){
+      lastErr=e&&e.message?e.message:String(e);
+    }
+  }
+  throw new Error(lastErr||'CDN load failed');
 }
 
 function setBusy(state){
@@ -209,6 +421,26 @@ function toMono(b){
   return o;
 }
 
+function buildVocalChain(oc,inputNode){
+  const hp=oc.createBiquadFilter();
+  hp.type='highpass';hp.frequency.value=120;hp.Q.value=0.7;
+  const ls=oc.createBiquadFilter();
+  ls.type='lowshelf';ls.frequency.value=250;ls.gain.value=-4.0;
+  const body=oc.createBiquadFilter();
+  body.type='peaking';body.frequency.value=1100;body.Q.value=0.9;body.gain.value=1.2;
+  const pk=oc.createBiquadFilter();
+  pk.type='peaking';pk.frequency.value=3200;pk.Q.value=1.0;pk.gain.value=2.0;
+  const ds=oc.createBiquadFilter();
+  ds.type='peaking';ds.frequency.value=5800;ds.Q.value=1.6;ds.gain.value=-3.2;
+  const hs=oc.createBiquadFilter();
+  hs.type='highshelf';hs.frequency.value=8000;hs.gain.value=1.2;
+  const lp=oc.createBiquadFilter();
+  lp.type='lowpass';lp.frequency.value=10500;lp.Q.value=0.65;
+  const cp=oc.createDynamicsCompressor();
+  cp.threshold.value=-19;cp.ratio.value=2.6;cp.attack.value=0.004;cp.release.value=0.12;
+  inputNode.connect(hp);hp.connect(ls);ls.connect(body);body.connect(pk);pk.connect(ds);ds.connect(hs);hs.connect(lp);lp.connect(cp);cp.connect(oc.destination);
+}
+
 function postProcess(y,sr){
   let actSq=0,actCnt=0,allSq=0;
   for(let i=0;i<y.length;i++){
@@ -234,17 +466,18 @@ function postProcess(y,sr){
 }
 
 async function renderSignalsmith(mono,sr,detectedF0){
-  const P=Math.min(2.15,Math.max(1,TARGET_F0/detectedF0));
+  const SignalsmithStretch=await loadSignalsmith();
+  const P=Math.min(2.15,Math.max(1,CFG.targetF0/detectedF0));
   const semitones=12*Math.log2(P);
-  const formantRatio=1+(MAX_FORMANT-1)*Math.min(1,(P-1)/0.32);
+  const formantRatio=1+(CFG.maxFormant-1)*Math.min(1,(P-1)/0.32);
   const formantSemitones=12*Math.log2(formantRatio);
   const dur=mono.length/sr;
   const totalFrames=mono.length+Math.ceil((LEAD_SEC+TAIL_SEC)*sr);
   const oc=new OfflineAudioContext(1,totalFrames,sr);
-  if(!oc.audioWorklet)throw new Error('AudioWorklet support nahi hai. HTTPS ya localhost par kholo.');
+  if(!oc.audioWorklet)throw new Error('AudioWorklet not supported');
   const stretch=await SignalsmithStretch(oc,{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[1]});
-  setProgress(0.45,true);
-  await stretch.addBuffers([mono]);
+  setProgress(0.48,true);
+  await stretch.addBuffers([mono.slice()]);
   const lat=typeof stretch.latency==='function'?stretch.latency():0.12;
   const startAt=Math.min(LEAD_SEC,Math.max(0.15,lat+0.05));
   stretch.schedule({
@@ -259,30 +492,33 @@ async function renderSignalsmith(mono,sr,detectedF0){
     tonalityHz:8000
   });
   stretch.schedule({output:startAt+dur,active:false});
-  const hp=oc.createBiquadFilter();
-  hp.type='highpass';hp.frequency.value=120;hp.Q.value=0.7;
-  const ls=oc.createBiquadFilter();
-  ls.type='lowshelf';ls.frequency.value=250;ls.gain.value=-4.0;
-  const body=oc.createBiquadFilter();
-  body.type='peaking';body.frequency.value=1100;body.Q.value=0.9;body.gain.value=1.2;
-  const pk=oc.createBiquadFilter();
-  pk.type='peaking';pk.frequency.value=3200;pk.Q.value=1.0;pk.gain.value=2.0;
-  const ds=oc.createBiquadFilter();
-  ds.type='peaking';ds.frequency.value=5800;ds.Q.value=1.6;ds.gain.value=-3.2;
-  const hs=oc.createBiquadFilter();
-  hs.type='highshelf';hs.frequency.value=8000;hs.gain.value=1.2;
-  const lp=oc.createBiquadFilter();
-  lp.type='lowpass';lp.frequency.value=10500;lp.Q.value=0.65;
-  const cp=oc.createDynamicsCompressor();
-  cp.threshold.value=-19;cp.ratio.value=2.6;cp.attack.value=0.004;cp.release.value=0.12;
-  stretch.connect(hp);hp.connect(ls);ls.connect(body);body.connect(pk);pk.connect(ds);ds.connect(hs);hs.connect(lp);lp.connect(cp);cp.connect(oc.destination);
-  setProgress(0.65,true);
+  buildVocalChain(oc,stretch);
+  await new Promise(r=>setTimeout(r,60));
+  setProgress(0.68,true);
   const rendered=await oc.startRendering();
   setProgress(0.92,true);
   const full=rendered.getChannelData(0);
   const startIdx=Math.min(full.length,Math.round(startAt*sr));
   const endIdx=Math.min(full.length,startIdx+mono.length);
-  return postProcess(full.slice(startIdx,endIdx),sr);
+  const slice=full.slice(startIdx,endIdx);
+  let pk=0;
+  for(let i=0;i<slice.length;i++){const av=Math.abs(slice[i]);if(av>pk)pk=av;}
+  if(pk<1e-4)throw new Error('Signalsmith output silent');
+  return postProcess(slice,sr);
+}
+
+async function renderFallback(mono,sr,detectedF0){
+  const copy=mono.slice();
+  const r=await runWorker({mode:'full',samples:copy,sr,cfg:CFG,f0:detectedF0},[copy.buffer]);
+  if(!r.ok)throw new Error(r.message||r.reason||'Fallback DSP failed');
+  const oc=new OfflineAudioContext(1,r.samples.length,sr),b=oc.createBuffer(1,r.samples.length,sr);
+  b.getChannelData(0).set(r.samples);
+  const src=oc.createBufferSource();
+  src.buffer=b;
+  buildVocalChain(oc,src);
+  src.start();
+  const y=(await oc.startRendering()).getChannelData(0).slice();
+  return postProcess(y,sr);
 }
 
 function wav(s,sr){
@@ -299,12 +535,13 @@ function wav(s,sr){
 
 async function run(buf){
   setBusy(true);
-  setProgress(0.08,true);
+  setProgress(0.05,true);
   try{
     st('Female voice ban rahi hai... thoda ruko.');
     const sr=buf.sampleRate;
     const mono=toMono(buf);
-    const det=await detectF0Worker(mono,sr);
+    const copy=mono.slice();
+    const det=await runWorker({mode:'f0',samples:copy,sr},[copy.buffer]);
     if(!det.ok){
       if(det.reason==='short')st('Audio bahut chhota hai. Kam se kam 1 second bolo.');
       else if(det.reason==='novoice')st('Awaaz detect nahi hui. Thoda saaf aur zor se bolo.');
@@ -313,7 +550,15 @@ async function run(buf){
       return;
     }
     setProgress(0.30,true);
-    const fin=await renderSignalsmith(mono,sr,det.f0);
+    let fin=null,engine='Signalsmith WASM',ssErr='';
+    try{
+      fin=await renderSignalsmith(mono,sr,det.f0);
+    }catch(e){
+      ssErr=e&&e.message?e.message:String(e);
+      engine='Built-in DSP';
+      st('Signalsmith load nahi hua, built-in engine se convert ho raha hai...');
+      fin=await renderFallback(mono,sr,det.f0);
+    }
     setProgress(1,true);
     if(convUrl)URL.revokeObjectURL(convUrl);
     convBlob=wav(fin,sr);
@@ -322,7 +567,7 @@ async function run(buf){
     pl.src=convUrl;
     pl.hidden=false;
     pl.play().catch(()=>{});
-    st('Ho gaya! Dobara try karna ho to naya record ya upload karo.');
+    st(ssErr?`Ho gaya! (${engine} — Signalsmith: ${ssErr})`:`Ho gaya! (${engine})`);
   }catch(e){
     st('Error: '+e.message);
   }finally{
@@ -451,7 +696,7 @@ $('dl').onclick=()=>{
   if(!convBlob||!convUrl)return;
   const a=document.createElement('a');
   a.href=convUrl;
-  a.download='female-voice-signalsmith.wav';
+  a.download='female-voice.wav';
   a.click();
 };
 </script>
