@@ -22,10 +22,10 @@ input[type=file]{display:none}
 .meter-wrap{display:flex;align-items:center;gap:10px;margin:8px 0 12px}
 .timer{font-size:.82rem;font-variant-numeric:tabular-nums;color:var(--danger);font-weight:600;min-width:44px}
 .bar{flex:1;height:6px;background:var(--panel);border:1px solid var(--border);border-radius:999px;overflow:hidden}
-.fill{height:100%;width:0%;background:var(--accent);transition:width .08s linear}
+.fill{height:100%;width:0%;background:var(--accent);transition:width .06s linear}
 .meter-wrap .fill{background:var(--danger)}
 .prog-wrap{margin:8px 0 12px}
-.st{font-size:.85rem;color:var(--muted);margin:10px 0;min-height:20px;line-height:1.4;word-break:break-word}
+.st{font-size:.85rem;color:var(--muted);margin:10px 0;min-height:20px;line-height:1.4}
 audio{width:100%;margin-top:6px}
 [hidden]{display:none!important}
 </style>
@@ -56,21 +56,11 @@ audio{width:100%;margin-top:6px}
 const $=id=>document.getElementById(id);
 const st=t=>$('st').textContent=t;
 
-window.addEventListener('error',e=>st('JS Error: '+e.message));
-window.addEventListener('unhandledrejection',e=>st('Error: '+(e.reason&&e.reason.message?e.reason.message:e.reason)));
-
 const CFG={targetF0:208,maxFormant:1.17,intonation:0.16,breathMix:0.014};
-const LEAD_SEC=0.35;
-const TAIL_SEC=0.25;
-const SS_URLS=[
-  'https://cdn.jsdelivr.net/npm/signalsmith-stretch/SignalsmithStretch.mjs',
-  'https://unpkg.com/signalsmith-stretch/SignalsmithStretch.mjs',
-  'https://cdn.jsdelivr.net/npm/signalsmith-stretch/+esm'
-];
 
 let ac=null,convBlob=null,convUrl=null,mr=null,chunks=[],recording=false,busy=false;
 let meterRaf=0,recStart=0,recStream=null,recSource=null,recAnalyser=null;
-let worker=null,workerUrl=null,ssFactory=null;
+let worker=null,workerUrl=null;
 
 const ctx=()=>{
   if(!ac)ac=new (window.AudioContext||window.webkitAudioContext)();
@@ -123,24 +113,24 @@ function resample(x,f){
   return y;
 }
 
-function detectYIN(x,sr,pStart,pSpan,fast){
+function detectYIN(x,sr,pStart,pSpan){
   const D=Math.max(1,Math.round(sr/11025)),dsr=sr/D,n=Math.floor(x.length/D),d=new Float32Array(n);
   for(let i=0;i<n;i++){
     let s=0;
     for(let k=0;k<D;k++)s+=x[i*D+k];
     d[i]=s/D;
   }
-  const stepSec=fast?0.015:0.01;
-  const hop=Math.round(stepSec*sr),hd=Math.round(stepSec*dsr),W=Math.round(0.032*dsr);
+  const hop=Math.round(0.01*sr),hd=Math.round(0.01*dsr),W=Math.round(0.032*dsr);
   const minL=Math.max(2,Math.floor(dsr/420)),maxL=Math.ceil(dsr/68);
-  const F=Math.floor(x.length/hop),per=new Float32Array(F),cmnd=new Float32Array(maxL+2);
+  const F=Math.floor(x.length/hop),per=new Float32Array(F);
+  const cmnd=new Float32Array(maxL+2);
   let gE=0;
   for(let i=0;i<n;i++)gE+=d[i]*d[i];
   gE/=Math.max(1,n);
   const Wf=Math.round(0.025*sr);
   let lastReport=0;
   for(let f=0;f<F;f++){
-    if(pSpan>0&&f-lastReport>40){
+    if(f-lastReport>40){
       lastReport=f;
       self.postMessage({type:'progress',value:pStart+(f/Math.max(1,F))*pSpan});
     }
@@ -188,7 +178,7 @@ function detectYIN(x,sr,pStart,pSpan,fast){
       }
     }
     let fullLag=lag*D;
-    if(!fast&&D>1){
+    if(D>1){
       const a2=f*hop-(Wf>>1),center=Math.round(fullLag),lo=Math.max(8,center-D-1),hi=center+D+1;
       if(a2>=0&&a2+Wf+hi<x.length){
         let bl=center,bv=Infinity;
@@ -242,15 +232,27 @@ function dominantPolarity(x){
   return p>=n?1:-1;
 }
 
-function convertFallback(x0,sr,cfg,detectedF0){
-  const mp=sr/detectedF0;
+function applyFades(arr,sr){
+  const fLen=Math.min(Math.floor(sr*0.01),arr.length>>1);
+  for(let i=0;i<fLen;i++){
+    const g=i/fLen;
+    arr[i]*=g;
+    arr[arr.length-1-i]*=g;
+  }
+}
+
+function convert(x0,sr,cfg){
+  if(x0.length<Math.max(1024,Math.floor(0.12*sr)))return {ok:false,reason:'short'};
+  const p0=detectYIN(x0,sr,0,0.35),mp=median(p0.per);
+  if(!mp)return {ok:false,reason:'novoice'};
+  const detectedF0=sr/mp;
   const P=Math.min(2.15,Math.max(1,cfg.targetF0/detectedF0));
   const f=1+(cfg.maxFormant-1)*Math.min(1,(P-1)/0.32);
   const srcForResample=f>1.01?lowpassZeroPhase(x0,sr,(0.45*sr)/f):x0;
   const x=resample(srcForResample,f);
   if(x.length<512)return {ok:false,reason:'short'};
   const pol=dominantPolarity(x);
-  const {per,hop}=detectYIN(x,sr,0.35,0.35,false),meanPer=mp/f;
+  const {per,hop}=detectYIN(x,sr,0.35,0.35),meanPer=mp/f;
   const N=x.length,uv=Math.round(0.0075*sr);
   const marks=[];
   let t=0,prevVoiced=false,lastT=meanPer;
@@ -331,28 +333,17 @@ function convertFallback(x0,sr,cfg,detectedF0){
     const v=out[i]/Math.max(ws[i],0.65);
     res[i]=isFinite(v)?v:0;
   }
-  return {ok:true,samples:res};
+  applyFades(res,sr);
+  self.postMessage({type:'progress',value:0.96});
+  return {ok:true,samples:res,detectedF0,P};
 }
 
 self.onmessage=e=>{
-  const {mode,samples,sr,cfg,f0}=e.data;
+  const {samples,sr,cfg}=e.data;
   try{
-    if(mode==='f0'){
-      if(samples.length<Math.max(1024,Math.floor(0.12*sr))){
-        self.postMessage({type:'done',ok:false,reason:'short'});
-        return;
-      }
-      const p0=detectYIN(samples,sr,0.05,0.22,true),mp=median(p0.per);
-      if(!mp){
-        self.postMessage({type:'done',ok:false,reason:'novoice'});
-        return;
-      }
-      self.postMessage({type:'done',ok:true,f0:sr/mp});
-    }else{
-      const r=convertFallback(samples,sr,cfg,f0);
-      if(r.ok)self.postMessage({type:'done',ok:true,samples:r.samples},[r.samples.buffer]);
-      else self.postMessage({type:'done',ok:false,reason:r.reason});
-    }
+    const r=convert(samples,sr,cfg);
+    if(r.ok)self.postMessage({type:'done',ok:true,samples:r.samples,detectedF0:r.detectedF0,P:r.P},[r.samples.buffer]);
+    else self.postMessage({type:'done',ok:false,reason:r.reason});
   }catch(err){
     self.postMessage({type:'done',ok:false,reason:'error',message:err.message});
   }
@@ -365,34 +356,6 @@ function getWorker(){
     worker=new Worker(workerUrl);
   }
   return worker;
-}
-
-function runWorker(payload,transfer){
-  return new Promise((resolve,reject)=>{
-    const w=getWorker();
-    w.onmessage=e=>{
-      const d=e.data;
-      if(d.type==='progress')setProgress(d.value,true);
-      else if(d.type==='done')resolve(d);
-    };
-    w.onerror=err=>reject(new Error(err.message||'Worker error'));
-    w.postMessage(payload,transfer||[]);
-  });
-}
-
-async function loadSignalsmith(){
-  if(ssFactory)return ssFactory;
-  let lastErr='';
-  for(const url of SS_URLS){
-    try{
-      const mod=await import(url);
-      const fn=mod&&(mod.default||mod.SignalsmithStretch||mod);
-      if(typeof fn==='function'){ssFactory=fn;return fn;}
-    }catch(e){
-      lastErr=e&&e.message?e.message:String(e);
-    }
-  }
-  throw new Error(lastErr||'CDN load failed');
 }
 
 function setBusy(state){
@@ -421,7 +384,25 @@ function toMono(b){
   return o;
 }
 
-function buildVocalChain(oc,inputNode){
+function runWorkerDSP(mono,sr){
+  return new Promise((resolve,reject)=>{
+    const w=getWorker();
+    w.onmessage=e=>{
+      const d=e.data;
+      if(d.type==='progress')setProgress(d.value,true);
+      else if(d.type==='done')resolve(d);
+    };
+    w.onerror=err=>reject(new Error(err.message||'Worker error'));
+    w.postMessage({samples:mono,sr,cfg:CFG},[mono.buffer]);
+  });
+}
+
+async function finish(samples,sr){
+  for(let i=0;i<samples.length;i++)if(!isFinite(samples[i]))samples[i]=0;
+  const oc=new OfflineAudioContext(1,samples.length,sr),b=oc.createBuffer(1,samples.length,sr);
+  b.getChannelData(0).set(samples);
+  const src=oc.createBufferSource();
+  src.buffer=b;
   const hp=oc.createBiquadFilter();
   hp.type='highpass';hp.frequency.value=120;hp.Q.value=0.7;
   const ls=oc.createBiquadFilter();
@@ -438,13 +419,11 @@ function buildVocalChain(oc,inputNode){
   lp.type='lowpass';lp.frequency.value=10500;lp.Q.value=0.65;
   const cp=oc.createDynamicsCompressor();
   cp.threshold.value=-19;cp.ratio.value=2.6;cp.attack.value=0.004;cp.release.value=0.12;
-  inputNode.connect(hp);hp.connect(ls);ls.connect(body);body.connect(pk);pk.connect(ds);ds.connect(hs);hs.connect(lp);lp.connect(cp);cp.connect(oc.destination);
-}
-
-function postProcess(y,sr){
+  src.connect(hp);hp.connect(ls);ls.connect(body);body.connect(pk);pk.connect(ds);ds.connect(hs);hs.connect(lp);lp.connect(cp);cp.connect(oc.destination);
+  src.start();
+  const y=(await oc.startRendering()).getChannelData(0).slice();
   let actSq=0,actCnt=0,allSq=0;
   for(let i=0;i<y.length;i++){
-    if(!isFinite(y[i]))y[i]=0;
     const v=y[i],sq=v*v;
     allSq+=sq;
     if(Math.abs(v)>0.01){actSq+=sq;actCnt++;}
@@ -465,62 +444,6 @@ function postProcess(y,sr){
   return y;
 }
 
-async function renderSignalsmith(mono,sr,detectedF0){
-  const SignalsmithStretch=await loadSignalsmith();
-  const P=Math.min(2.15,Math.max(1,CFG.targetF0/detectedF0));
-  const semitones=12*Math.log2(P);
-  const formantRatio=1+(CFG.maxFormant-1)*Math.min(1,(P-1)/0.32);
-  const formantSemitones=12*Math.log2(formantRatio);
-  const dur=mono.length/sr;
-  const totalFrames=mono.length+Math.ceil((LEAD_SEC+TAIL_SEC)*sr);
-  const oc=new OfflineAudioContext(1,totalFrames,sr);
-  if(!oc.audioWorklet)throw new Error('AudioWorklet not supported');
-  const stretch=await SignalsmithStretch(oc,{numberOfInputs:0,numberOfOutputs:1,outputChannelCount:[1]});
-  setProgress(0.48,true);
-  await stretch.addBuffers([mono.slice()]);
-  const lat=typeof stretch.latency==='function'?stretch.latency():0.12;
-  const startAt=Math.min(LEAD_SEC,Math.max(0.15,lat+0.05));
-  stretch.schedule({
-    output:startAt,
-    active:true,
-    input:0,
-    rate:1,
-    semitones,
-    formantSemitones,
-    formantCompensation:true,
-    formantBaseHz:Math.max(70,Math.min(350,detectedF0)),
-    tonalityHz:8000
-  });
-  stretch.schedule({output:startAt+dur,active:false});
-  buildVocalChain(oc,stretch);
-  await new Promise(r=>setTimeout(r,60));
-  setProgress(0.68,true);
-  const rendered=await oc.startRendering();
-  setProgress(0.92,true);
-  const full=rendered.getChannelData(0);
-  const startIdx=Math.min(full.length,Math.round(startAt*sr));
-  const endIdx=Math.min(full.length,startIdx+mono.length);
-  const slice=full.slice(startIdx,endIdx);
-  let pk=0;
-  for(let i=0;i<slice.length;i++){const av=Math.abs(slice[i]);if(av>pk)pk=av;}
-  if(pk<1e-4)throw new Error('Signalsmith output silent');
-  return postProcess(slice,sr);
-}
-
-async function renderFallback(mono,sr,detectedF0){
-  const copy=mono.slice();
-  const r=await runWorker({mode:'full',samples:copy,sr,cfg:CFG,f0:detectedF0},[copy.buffer]);
-  if(!r.ok)throw new Error(r.message||r.reason||'Fallback DSP failed');
-  const oc=new OfflineAudioContext(1,r.samples.length,sr),b=oc.createBuffer(1,r.samples.length,sr);
-  b.getChannelData(0).set(r.samples);
-  const src=oc.createBufferSource();
-  src.buffer=b;
-  buildVocalChain(oc,src);
-  src.start();
-  const y=(await oc.startRendering()).getChannelData(0).slice();
-  return postProcess(y,sr);
-}
-
 function wav(s,sr){
   const bf=new ArrayBuffer(44+s.length*2),v=new DataView(bf);
   const w=(o,t)=>{for(let i=0;i<t.length;i++)v.setUint8(o+i,t.charCodeAt(i));};
@@ -535,30 +458,20 @@ function wav(s,sr){
 
 async function run(buf){
   setBusy(true);
-  setProgress(0.05,true);
+  setProgress(0.02,true);
   try{
     st('Female voice ban rahi hai... thoda ruko.');
     const sr=buf.sampleRate;
     const mono=toMono(buf);
-    const copy=mono.slice();
-    const det=await runWorker({mode:'f0',samples:copy,sr},[copy.buffer]);
-    if(!det.ok){
-      if(det.reason==='short')st('Audio bahut chhota hai. Kam se kam 1 second bolo.');
-      else if(det.reason==='novoice')st('Awaaz detect nahi hui. Thoda saaf aur zor se bolo.');
-      else st('Error: '+(det.message||'Pitch detection failed'));
+    const res=await runWorkerDSP(mono,sr);
+    if(!res.ok){
+      if(res.reason==='short')st('Audio bahut chhota hai. Kam se kam 1 second bolo.');
+      else if(res.reason==='novoice')st('Awaaz detect nahi hui. Thoda saaf aur zor se bolo.');
+      else st('Error: '+(res.message||'Conversion failed'));
       setProgress(0,false);
       return;
     }
-    setProgress(0.30,true);
-    let fin=null,engine='Signalsmith WASM',ssErr='';
-    try{
-      fin=await renderSignalsmith(mono,sr,det.f0);
-    }catch(e){
-      ssErr=e&&e.message?e.message:String(e);
-      engine='Built-in DSP';
-      st('Signalsmith load nahi hua, built-in engine se convert ho raha hai...');
-      fin=await renderFallback(mono,sr,det.f0);
-    }
+    const fin=await finish(res.samples,sr);
     setProgress(1,true);
     if(convUrl)URL.revokeObjectURL(convUrl);
     convBlob=wav(fin,sr);
@@ -567,7 +480,7 @@ async function run(buf){
     pl.src=convUrl;
     pl.hidden=false;
     pl.play().catch(()=>{});
-    st(ssErr?`Ho gaya! (${engine} — Signalsmith: ${ssErr})`:`Ho gaya! (${engine})`);
+    st('Ho gaya! Dobara try karna ho to naya record ya upload karo.');
   }catch(e){
     st('Error: '+e.message);
   }finally{
