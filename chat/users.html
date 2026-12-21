@@ -264,10 +264,23 @@ body.light-mode {
 }
 
 .page-title {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
+  display: block;
   margin-bottom: 20px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--dark-border2);
+}
+
+.title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+#onlineCount {
+  font-size: 40px;
+  font-weight: 800;
+  line-height: 1.1;
+  color: var(--accent);
 }
 
 .page-title h2 {
@@ -276,29 +289,22 @@ body.light-mode {
   color: var(--dark-text);
 }
 
+.page-title p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--dark-text-muted);
+}
+
+.light-mode .page-title {
+  border-bottom-color: var(--light-border2);
+}
+
 .light-mode .page-title h2 {
   color: var(--light-text);
 }
 
-.online-badge {
-  background: rgba(34, 197, 94, 0.15);
-  color: #22c55e;
-  padding: 5px 12px;
-  border-radius: 20px;
-  font-size: 13px;
-  font-weight: 600;
-  border: 1px solid rgba(34, 197, 94, 0.3);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.status-dot {
-  width: 8px;
-  height: 8px;
-  background: #22c55e;
-  border-radius: 50%;
-  box-shadow: 0 0 5px #22c55e;
+.light-mode .page-title p {
+  color: var(--light-text-muted);
 }
 
 .search-section {
@@ -800,11 +806,11 @@ body.light-mode {
 </div>
 
   <div class="page-title">
-    <h2>Active Now</h2>
-    <div class="online-badge">
-      <div class="status-dot"></div>
-      <output id="onlineCount">0</output>&nbsp;Online
+    <div class="title-row">
+      <output id="onlineCount">0</output>
+      <h2>Active Now</h2>
     </div>
+    <p>Add anyone and start chatting</p>
   </div>
 
   <search class="search-section">
@@ -943,7 +949,7 @@ body.light-mode {
 import { initializeApp, getApps } from "firebase/app";
 import { getDatabase, ref, onChildAdded, onChildChanged, onChildRemoved } from "firebase/database";
 
-const baseUrl = window.MEDIA_STORAGE_URL.replace(/\/$/, "");
+const baseUrl = (window.MEDIA_STORAGE_URL || "").replace(/\/$/, "");
 
 const targetAppUsers = "TalkRushUsersApp";
 const appUsers = getApps().find(a => a.name === targetAppUsers) || initializeApp({
@@ -972,6 +978,7 @@ const ICONS = {
 let currentNickname = localStorage.getItem("talkrush_nickname");
 let isInitialLoaded = false;
 let myFriendsMap = {};
+const pendingFriends = new Set();
 let friendsWs = null;
 let friendsPingInterval = null;
 let reconnectTimer = null;
@@ -1299,17 +1306,19 @@ function processFriendsData(friendsObj) {
 
 function fetchUserFriends() {
   const myNick = getMyNick();
-  if (!myNick || myNick === 'Guest') return;
+  if (!myNick || myNick === 'Guest') return Promise.resolve({});
 
   const encodedNick = encodeURIComponent(JSON.stringify(myNick));
   const query = (field) => fetch(`${baseUrl}/friends.json?orderBy=%22${field}%22&equalTo=${encodedNick}`)
     .then(r => r.json())
     .catch(() => ({}));
 
-  Promise.all([query('nickname1'), query('nickname2')]).then(([d1, d2]) => {
+  return Promise.all([query('nickname1'), query('nickname2')]).then(([d1, d2]) => {
+    const merged = { ...(d1 || {}), ...(d2 || {}) };
     myFriendsMap = {};
-    processFriendsData({ ...(d1 || {}), ...(d2 || {}) });
-  }).catch(() => {});
+    processFriendsData(merged);
+    return merged;
+  }).catch(() => ({}));
 }
 
 function handleFriendsMessage(event) {
@@ -1391,6 +1400,24 @@ function initFriendsListener() {
   };
 }
 
+async function findExistingChatId(myNick, targetNickname) {
+  const myClean = cleanNick(myNick);
+  const tClean = cleanNick(targetNickname);
+
+  const localId = myFriendsMap[targetNickname] || myFriendsMap[tClean];
+  if (localId) return localId;
+
+  const friends = await fetchUserFriends();
+  const match = Object.entries(friends).find(([, data]) => {
+    if (!data) return false;
+    const u1 = cleanNick(data.nickname1);
+    const u2 = cleanNick(data.nickname2);
+    return (u1 === myClean && u2 === tClean) || (u1 === tClean && u2 === myClean);
+  });
+
+  return match ? match[0] : null;
+}
+
 window.addFriend = async (targetNickname) => {
   const myNick = getMyNick();
   if (!myNick || myNick === 'Guest') {
@@ -1399,6 +1426,8 @@ window.addFriend = async (targetNickname) => {
   }
 
   const tClean = cleanNick(targetNickname);
+  if (cleanNick(myNick) === tClean || pendingFriends.has(tClean)) return;
+
   if (myFriendsMap[targetNickname] || myFriendsMap[tClean]) {
     window.messageUser(targetNickname);
     return;
@@ -1412,7 +1441,20 @@ window.addFriend = async (targetNickname) => {
   );
   if (!isConfirmed) return;
 
+  if (pendingFriends.has(tClean)) return;
+  pendingFriends.add(tClean);
+
   try {
+    const existingChatId = await findExistingChatId(myNick, targetNickname);
+    if (existingChatId) {
+      myFriendsMap[targetNickname] = existingChatId;
+      myFriendsMap[tClean] = existingChatId;
+      updateAllFriendButtons();
+      ui.toast(`${targetNickname} is already in your friends list!`, 'info');
+      window.messageUser(targetNickname);
+      return;
+    }
+
     const res = await fetch(`${baseUrl}/friends.json`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1434,6 +1476,8 @@ window.addFriend = async (targetNickname) => {
     ui.toast(`Added ${targetNickname} as a friend!`, 'success');
   } catch (error) {
     ui.error("Error", "Failed to add friend. Please try again.");
+  } finally {
+    pendingFriends.delete(tClean);
   }
 };
 
