@@ -12,7 +12,7 @@ description: "Database Cleanup utility for TalkRush"
     --dark-text: #fff;
     --dark-icon-color: #ccc;
     --dark-icon-hover-bg: rgba(255,255,255,0.1);
-    
+
     --light-bg: #f5f5f5;
     --light-header-bg: #ffffff;
     --light-header-border: #e0e0e0;
@@ -24,13 +24,13 @@ description: "Database Cleanup utility for TalkRush"
     --accent-hover: #ff5535;
     --accent-dim: rgba(255,107,74,0.15);
     --accent-border: rgba(255,107,74,0.25);
-    
+
     --dark-surface: #111114;
     --dark-card: #1a1a1e;
     --dark-border: rgba(255,255,255,0.06);
     --dark-border2: rgba(255,255,255,0.08);
     --dark-text-muted: rgba(255,255,255,0.4);
-    
+
     --light-surface: #ffffff;
     --light-border: rgba(0,0,0,0.07);
     --light-border2: rgba(0,0,0,0.1);
@@ -45,9 +45,9 @@ description: "Database Cleanup utility for TalkRush"
     color: var(--dark-text);
     font-family: Arial, sans-serif;
   }
-  body.light-mode { 
-    background: var(--light-bg); 
-    color: var(--light-text); 
+  body.light-mode {
+    background: var(--light-bg);
+    color: var(--light-text);
   }
 
   .app-header {
@@ -65,9 +65,9 @@ description: "Database Cleanup utility for TalkRush"
     border-bottom: 1px solid var(--dark-header-border);
     z-index: 10000;
   }
-  .light-mode .app-header { 
-    background: var(--light-header-bg); 
-    border-bottom: 1px solid var(--light-header-border); 
+  .light-mode .app-header {
+    background: var(--light-header-bg);
+    border-bottom: 1px solid var(--light-header-border);
     box-shadow: 0 2px 4px rgba(0,0,0,0.05);
   }
 
@@ -175,7 +175,7 @@ description: "Database Cleanup utility for TalkRush"
     border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
   }
   .light-mode .log-entry { border-bottom-color: rgba(0, 0, 0, 0.05); }
-  
+
   .log-entry:last-child {
     border-bottom: none;
     margin-bottom: 0;
@@ -240,6 +240,7 @@ description: "Database Cleanup utility for TalkRush"
   import { getDatabase, ref, get, update } from "firebase/database";
 
   const baseUrl = window.MEDIA_STORAGE_URL.replace(/\/$/, "");
+  const MAX_LOG_ENTRIES = 100;
 
   const firebaseConfigGroups = {
     databaseURL: "https://talkrush2-default-rtdb.asia-southeast1.firebasedatabase.app"
@@ -251,11 +252,64 @@ description: "Database Cleanup utility for TalkRush"
   const usersStatus = document.getElementById('usersStatus');
   const usersLogs = document.getElementById('usersLogs');
 
-  function logToUsers(message) {
+  const cleanGroupsBtn = document.getElementById('cleanGroupsBtn');
+  const groupsStatus = document.getElementById('groupsStatus');
+  const groupsLogs = document.getElementById('groupsLogs');
+
+  const cleanMediaBtn = document.getElementById('cleanMediaBtn');
+  const mediaStatus = document.getElementById('mediaStatus');
+  const mediaLogs = document.getElementById('mediaLogs');
+
+  function appendLog(container, message) {
     const entry = document.createElement('div');
     entry.className = 'log-entry';
     entry.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
-    usersLogs.prepend(entry);
+    container.prepend(entry);
+    while (container.children.length > MAX_LOG_ENTRIES) {
+      container.removeChild(container.lastChild);
+    }
+  }
+
+  function logToUsers(message) {
+    appendLog(usersLogs, message);
+  }
+
+  function logToGroups(message) {
+    appendLog(groupsLogs, message);
+  }
+
+  function logToMedia(message) {
+    appendLog(mediaLogs, message);
+  }
+
+  async function getServerNow(logFn) {
+    const clientNow = Date.now();
+    try {
+      const res = await fetch(`${baseUrl}/api/time?clientTime=${clientNow}`);
+      if (!res.ok) throw new Error(`Status ${res.status}`);
+      const data = await res.json();
+      const serverTime = Number(data && data.serverTime);
+      if (Number.isFinite(serverTime) && serverTime > 0) {
+        return serverTime;
+      }
+      const offset = Number(data && data.serverTimeOffset);
+      if (Number.isFinite(offset)) {
+        return clientNow + offset;
+      }
+    } catch (err) {
+      if (logFn) logFn(`Server time unavailable (${err.message}), using device clock.`);
+    }
+    return clientNow;
+  }
+
+  async function sendPatch(path, body) {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) throw new Error(`${path} failed with status ${res.status}`);
+    return res;
   }
 
   cleanUsersBtn.addEventListener('click', async () => {
@@ -266,8 +320,9 @@ description: "Database Cleanup utility for TalkRush"
 
     try {
       const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-      const cutoffTime = Date.now() - SEVEN_DAYS_MS;
-      
+      const serverNow = await getServerNow(logToUsers);
+      const cutoffTime = serverNow - SEVEN_DAYS_MS;
+
       logToUsers(`Cutoff Time: ${new Date(cutoffTime).toLocaleString()}`);
 
       const res = await fetch(`${baseUrl}/friends.json`);
@@ -284,10 +339,18 @@ description: "Database Cleanup utility for TalkRush"
         const updatesMessages = {};
         const updatesTyping = {};
         let count = 0;
+        let skippedCount = 0;
 
         Object.entries(friendsData).forEach(([chatId, data]) => {
-          if (!data) return;
-          const lastTime = data.lastTimestamp || 0;
+          if (!data || typeof data !== 'object') {
+            skippedCount++;
+            return;
+          }
+          const lastTime = Number(data.lastTimestamp);
+          if (!Number.isFinite(lastTime) || lastTime <= 0) {
+            skippedCount++;
+            return;
+          }
 
           if (lastTime < cutoffTime) {
             updatesFriends[chatId] = null;
@@ -297,27 +360,39 @@ description: "Database Cleanup utility for TalkRush"
           }
         });
 
+        if (skippedCount > 0) {
+          logToUsers(`Skipped ${skippedCount} chats with missing or zero lastTimestamp.`);
+        }
+
         if (count > 0) {
+          const confirmed = confirm(`Delete ${count} inactive friend chats older than 7 days? (friends, messages, and typing will be wiped)`);
+          if (!confirmed) {
+            usersStatus.textContent = "Cleanup cancelled.";
+            usersStatus.style.color = "#f59e0b";
+            logToUsers("Friends chat cleanup cancelled by user.");
+            return;
+          }
+
           usersStatus.textContent = `Deleting ${count} chat records...`;
-          
-          await Promise.all([
-            fetch(`${baseUrl}/friends.json`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(updatesFriends)
-            }),
-            fetch(`${baseUrl}/messages.json`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(updatesMessages)
-            }),
-            fetch(`${baseUrl}/typing.json`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(updatesTyping)
-            })
+
+          const results = await Promise.allSettled([
+            sendPatch('/friends.json', updatesFriends),
+            sendPatch('/messages.json', updatesMessages),
+            sendPatch('/typing.json', updatesTyping)
           ]);
-          
+
+          const labels = ['friends', 'messages', 'typing'];
+          const failed = [];
+          results.forEach((r, idx) => {
+            if (r.status === 'rejected') {
+              failed.push(`${labels[idx]} (${r.reason.message})`);
+            }
+          });
+
+          if (failed.length > 0) {
+            throw new Error(`Partial failure: ${failed.join(', ')}`);
+          }
+
           usersStatus.textContent = `Successfully deleted ${count} old records.`;
           usersStatus.style.color = "#25D366";
           logToUsers(`Cleaned up ${count} inactive threads from friends, messages and typing.`);
@@ -331,22 +406,11 @@ description: "Database Cleanup utility for TalkRush"
       usersStatus.textContent = "Error occurred!";
       usersStatus.style.color = "#ff4d4d";
       logToUsers(`Error: ${error.message}`);
+    } finally {
+      cleanUsersBtn.textContent = "Clean";
+      cleanUsersBtn.disabled = false;
     }
-
-    cleanUsersBtn.textContent = "Clean";
-    cleanUsersBtn.disabled = false;
   });
-
-  const cleanGroupsBtn = document.getElementById('cleanGroupsBtn');
-  const groupsStatus = document.getElementById('groupsStatus');
-  const groupsLogs = document.getElementById('groupsLogs');
-
-  function logToGroups(message) {
-    const entry = document.createElement('div');
-    entry.className = 'log-entry';
-    entry.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
-    groupsLogs.prepend(entry);
-  }
 
   cleanGroupsBtn.addEventListener('click', async () => {
     cleanGroupsBtn.disabled = true;
@@ -356,39 +420,60 @@ description: "Database Cleanup utility for TalkRush"
 
     try {
       const FIFTEEN_DAYS_MS = 15 * 24 * 60 * 60 * 1000;
-      const cutoffTime = Date.now() - FIFTEEN_DAYS_MS;
-      
+      const serverNow = await getServerNow(logToGroups);
+      const cutoffTime = serverNow - FIFTEEN_DAYS_MS;
+
       logToGroups(`Cutoff Time: ${new Date(cutoffTime).toLocaleString()}`);
 
       const groupsSnap = await get(ref(dbGroups, 'groups'));
-      
+
       if (!groupsSnap.exists()) {
         groupsStatus.textContent = "No groups found.";
         groupsStatus.style.color = "#25D366";
-        cleanGroupsBtn.textContent = "Clean";
-        cleanGroupsBtn.disabled = false;
         return;
       }
 
       const deadGroups = [];
+      let skippedCount = 0;
+
       groupsSnap.forEach((childSnap) => {
         const groupName = childSnap.key;
         const groupData = childSnap.val();
-        const lastActivity = groupData.lastActivity || 0;
+        if (!groupData || typeof groupData !== 'object') {
+          skippedCount++;
+          return;
+        }
+        const lastActivity = Number(groupData.lastActivity);
+        if (!Number.isFinite(lastActivity) || lastActivity <= 0) {
+          skippedCount++;
+          return;
+        }
 
         if (lastActivity < cutoffTime) {
           deadGroups.push(groupName);
         }
       });
 
+      if (skippedCount > 0) {
+        logToGroups(`Skipped ${skippedCount} groups with invalid or missing lastActivity.`);
+      }
+
       if (deadGroups.length === 0) {
         groupsStatus.textContent = "No dead groups found.";
         groupsStatus.style.color = "#25D366";
         logToGroups("All groups are active within the last 15 days.");
       } else {
+        const confirmed = confirm(`Delete ${deadGroups.length} inactive groups (15+ days dead) along with their messages and replies?`);
+        if (!confirmed) {
+          groupsStatus.textContent = "Cleanup cancelled.";
+          groupsStatus.style.color = "#f59e0b";
+          logToGroups("Inactive groups cleanup cancelled by user.");
+          return;
+        }
+
         const updates = {};
-        
-        deadGroups.forEach(groupName => {
+
+        deadGroups.forEach((groupName) => {
           updates[`groups/${groupName}`] = null;
           updates[`group_messages/${groupName}`] = null;
           logToGroups(`Marked dead group: ${groupName}`);
@@ -398,8 +483,9 @@ description: "Database Cleanup utility for TalkRush"
         if (repliesSnap.exists()) {
           let replyCleanCount = 0;
           repliesSnap.forEach((userNode) => {
+            if (!userNode || typeof userNode.hasChild !== 'function') return;
             const userKey = userNode.key;
-            deadGroups.forEach(groupName => {
+            deadGroups.forEach((groupName) => {
               if (userNode.hasChild(groupName)) {
                 updates[`group_reply/${userKey}/${groupName}`] = null;
                 replyCleanCount++;
@@ -413,32 +499,20 @@ description: "Database Cleanup utility for TalkRush"
 
         groupsStatus.textContent = `Deleting ${deadGroups.length} dead groups...`;
         await update(ref(dbGroups), updates);
-        
+
         groupsStatus.textContent = `Successfully deleted ${deadGroups.length} groups.`;
         groupsStatus.style.color = "#25D366";
         logToGroups(`Deleted ${deadGroups.length} groups completely.`);
       }
-
     } catch (error) {
       groupsStatus.textContent = "Error occurred!";
       groupsStatus.style.color = "#ff4d4d";
       logToGroups(`Error: ${error.message}`);
+    } finally {
+      cleanGroupsBtn.textContent = "Clean";
+      cleanGroupsBtn.disabled = false;
     }
-
-    cleanGroupsBtn.textContent = "Clean";
-    cleanGroupsBtn.disabled = false;
   });
-
-  const cleanMediaBtn = document.getElementById('cleanMediaBtn');
-  const mediaStatus = document.getElementById('mediaStatus');
-  const mediaLogs = document.getElementById('mediaLogs');
-
-  function logToMedia(message) {
-    const entry = document.createElement('div');
-    entry.className = 'log-entry';
-    entry.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
-    mediaLogs.prepend(entry);
-  }
 
   cleanMediaBtn.addEventListener('click', async () => {
     cleanMediaBtn.disabled = true;
@@ -446,64 +520,102 @@ description: "Database Cleanup utility for TalkRush"
     mediaStatus.textContent = "Fetching uploads list from server...";
     mediaStatus.style.color = "#34B7F1";
 
-    const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-    const cutoffTime = Date.now() - THIRTY_DAYS_MS;
-
     try {
-      logToMedia("Querying uploads list from server...");
+      const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+      const serverNow = await getServerNow(logToMedia);
+      const cutoffTime = serverNow - THIRTY_DAYS_MS;
 
-      const res = await fetch(`${baseUrl}/uploads.json`);
+      logToMedia(`Cutoff Time: ${new Date(cutoffTime).toLocaleString()}`);
+      logToMedia("Querying expired uploads from server...");
+
+      const res = await fetch(`${baseUrl}/uploads.json?orderBy=%22timestamp%22&endAt=${cutoffTime}`);
       if (!res.ok) throw new Error(`Server returned status ${res.status}`);
 
       const uploadsData = await res.json();
       if (!uploadsData || typeof uploadsData !== 'object' || Object.keys(uploadsData).length === 0) {
-        mediaStatus.textContent = "No media files found on server.";
+        mediaStatus.textContent = "Storage is clean. No files older than 30 days.";
         mediaStatus.style.color = "#25D366";
-        logToMedia("No upload records exist.");
-        cleanMediaBtn.textContent = "Clean";
-        cleanMediaBtn.disabled = false;
+        logToMedia("No expired upload records found.");
         return;
       }
 
       const filesToDelete = [];
+      let skippedCount = 0;
+
       Object.values(uploadsData).forEach((item) => {
-        if (item && item.filename && item.timestamp && item.timestamp < cutoffTime) {
-          filesToDelete.push(item.filename);
+        if (!item || typeof item !== 'object' || !item.filename) return;
+        const ts = Number(item.timestamp);
+        if (!Number.isFinite(ts) || ts <= 0) {
+          skippedCount++;
+          return;
+        }
+        if (ts < cutoffTime) {
+          filesToDelete.push(String(item.filename));
         }
       });
 
-      if (filesToDelete.length === 0) {
+      if (skippedCount > 0) {
+        logToMedia(`Skipped ${skippedCount} upload records with missing or zero timestamp.`);
+      }
+
+      const uniqueFiles = Array.from(new Set(filesToDelete));
+
+      if (uniqueFiles.length === 0) {
         mediaStatus.textContent = "Storage is clean. No files older than 30 days.";
         mediaStatus.style.color = "#25D366";
         logToMedia("All files are active within the last 30 days.");
       } else {
-        logToMedia(`Found ${filesToDelete.length} expired media files. Cleaning from server...`);
-        mediaStatus.textContent = `Deleting ${filesToDelete.length} files...`;
-
-        let deletedCount = 0;
-        const batchSize = 10;
-
-        for (let i = 0; i < filesToDelete.length; i += batchSize) {
-          const chunk = filesToDelete.slice(i, i + batchSize);
-          await Promise.all(chunk.map(async (filename) => {
-            try {
-              await fetch(`${baseUrl}/uploads/${filename}`, { method: "DELETE" });
-              deletedCount++;
-            } catch (err) {}
-          }));
+        const confirmed = confirm(`Delete ${uniqueFiles.length} media files older than 30 days?`);
+        if (!confirmed) {
+          mediaStatus.textContent = "Cleanup cancelled.";
+          mediaStatus.style.color = "#f59e0b";
+          logToMedia("Media cleanup cancelled by user.");
+          return;
         }
 
-        mediaStatus.textContent = `Success! Cleaned ${deletedCount} media files from server.`;
-        mediaStatus.style.color = "#25D366";
-        logToMedia(`Cleaned ${deletedCount} media files from server.`);
+        logToMedia(`Found ${uniqueFiles.length} expired media files. Cleaning from server...`);
+        mediaStatus.textContent = `Deleting ${uniqueFiles.length} files...`;
+
+        let deletedCount = 0;
+        let failedCount = 0;
+        const batchSize = 3;
+
+        for (let i = 0; i < uniqueFiles.length; i += batchSize) {
+          const chunk = uniqueFiles.slice(i, i + batchSize);
+          await Promise.all(chunk.map(async (filename) => {
+            try {
+              const delRes = await fetch(`${baseUrl}/uploads/${encodeURIComponent(filename)}`, { method: "DELETE" });
+              if (!delRes.ok) {
+                failedCount++;
+                logToMedia(`Failed (${delRes.status}): ${filename}`);
+                return;
+              }
+              deletedCount++;
+            } catch (err) {
+              failedCount++;
+              logToMedia(`Error deleting ${filename}: ${err.message}`);
+            }
+          }));
+          mediaStatus.textContent = `Deleting files... (${deletedCount + failedCount}/${uniqueFiles.length})`;
+        }
+
+        if (failedCount > 0) {
+          mediaStatus.textContent = `Cleaned ${deletedCount} files, ${failedCount} failed.`;
+          mediaStatus.style.color = "#f59e0b";
+          logToMedia(`Media cleanup done: ${deletedCount} deleted, ${failedCount} failed.`);
+        } else {
+          mediaStatus.textContent = `Success! Cleaned ${deletedCount} media files from server.`;
+          mediaStatus.style.color = "#25D366";
+          logToMedia(`Cleaned ${deletedCount} media files from server.`);
+        }
       }
     } catch (error) {
       mediaStatus.textContent = "Error occurred!";
       mediaStatus.style.color = "#ff4d4d";
       logToMedia(`Error: ${error.message}`);
+    } finally {
+      cleanMediaBtn.textContent = "Clean";
+      cleanMediaBtn.disabled = false;
     }
-
-    cleanMediaBtn.textContent = "Clean";
-    cleanMediaBtn.disabled = false;
   });
 </script>
