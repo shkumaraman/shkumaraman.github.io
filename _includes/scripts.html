@@ -1,5 +1,4 @@
 <script>
-// ---------- Service Worker ----------
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', function () {
     navigator.serviceWorker.register('{{ "/service-worker.js" | relative_url }}')
@@ -8,7 +7,6 @@ if ('serviceWorker' in navigator) {
   });
 }
 
-// ---------- Theme toggle ----------
 document.addEventListener('DOMContentLoaded', function () {
   const themeToggle = document.getElementById('themeToggle');
   if (!themeToggle) return;
@@ -33,15 +31,33 @@ document.addEventListener('DOMContentLoaded', function () {
   });
 });
 
-// ---------- Mobile keyboard / viewport fix ----------
 (function () {
   let maxVh = window.innerHeight;
   let currentWidth = window.innerWidth;
+
+  function resetViewportStyles() {
+    document.documentElement.style.overflow = '';
+    document.body.style.overflow = '';
+    const chatContainer = document.querySelector('.chat-container');
+    if (chatContainer) chatContainer.style.height = '';
+  }
 
   if (window.visualViewport) {
     maxVh = window.visualViewport.height;
 
     window.visualViewport.addEventListener('resize', function () {
+      const chatOpen = document.body.classList.contains('chat-open');
+      if (!chatOpen || window.innerWidth >= 900) {
+        resetViewportStyles();
+        if (window.innerWidth !== currentWidth) {
+          currentWidth = window.innerWidth;
+          maxVh = window.visualViewport.height;
+        } else if (window.visualViewport.height > maxVh) {
+          maxVh = window.visualViewport.height;
+        }
+        return;
+      }
+
       const chatContainer = document.querySelector('.chat-container');
       if (window.visualViewport.scale > 1.05) return;
 
@@ -60,30 +76,33 @@ document.addEventListener('DOMContentLoaded', function () {
         document.body.style.overflow = 'hidden';
         if (chatContainer) chatContainer.style.height = window.visualViewport.height + 'px';
         window.scrollTo(0, 0);
+        const chatLog = document.getElementById('chatLog');
+        if (chatLog) chatLog.scrollTop = chatLog.scrollHeight;
       } else {
-        document.documentElement.style.overflow = '';
-        document.body.style.overflow = '';
-        if (chatContainer) chatContainer.style.height = '';
+        resetViewportStyles();
       }
-
-      const chatLog = document.getElementById('chatLog');
-      if (chatLog) chatLog.scrollTop = chatLog.scrollHeight;
     });
   }
 
   document.addEventListener('focusin', function (e) {
+    if (!document.body.classList.contains('chat-open') || window.innerWidth >= 900) return;
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
-      setTimeout(() => window.scrollTo(0, 0), 50);
+      setTimeout(() => {
+        if (document.body.classList.contains('chat-open') && window.innerWidth < 900) {
+          window.scrollTo(0, 0);
+        }
+      }, 50);
     }
   });
 })();
 
-// ---------- Media storage helpers ----------
 window.MEDIA_STORAGE_URL = "https://rtdb-5mix.onrender.com";
 
 window.rtdbPush = async function (path, data) {
+  const base = window.MEDIA_STORAGE_URL.replace(/\/$/, "");
   const cleanPath = String(path || '').replace(/^\/+|\/+$/g, '');
-  const res = await fetch(`${window.MEDIA_STORAGE_URL}/${cleanPath}.json`, {
+  const url = cleanPath ? `${base}/${cleanPath}.json` : `${base}/.json`;
+  const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data)
@@ -94,18 +113,21 @@ window.rtdbPush = async function (path, data) {
 
 window.uploadMediaToServer = function (fileOrBlob, originalName = "file") {
   return new Promise((resolve, reject) => {
+    const base = window.MEDIA_STORAGE_URL.replace(/\/$/, "");
     const formData = new FormData();
     formData.append("file", fileOrBlob, originalName);
     formData.append("target_path", "uploads");
 
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${window.MEDIA_STORAGE_URL}/api/upload`, true);
+    xhr.open("POST", `${base}/api/upload`, true);
+    xhr.timeout = 120000;
 
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const result = JSON.parse(xhr.responseText);
           const url = (result.data && result.data.url) ? result.data.url : '';
+          if (!url) return reject(new Error("Missing file URL from server"));
           resolve(url.replace(/^http:\/\//i, 'https://'));
         } catch (e) {
           reject(new Error("Invalid JSON response from server"));
@@ -114,21 +136,33 @@ window.uploadMediaToServer = function (fileOrBlob, originalName = "file") {
         reject(new Error(`Upload failed (${xhr.status})`));
       }
     };
+    xhr.ontimeout = () => reject(new Error("Upload timed out"));
     xhr.onerror = () => reject(new Error("Network error or CORS policy blocked the upload"));
     xhr.send(formData);
   });
 };
 
 window.deleteMediaFromServer = async function (fileUrl) {
-  if (!fileUrl || !window.MEDIA_STORAGE_URL) return;
+  if (!fileUrl || !window.MEDIA_STORAGE_URL) return false;
   try {
-    const filename = new URL(fileUrl).pathname.split('/').filter(Boolean).pop();
-    if (filename) {
-      await fetch(`${window.MEDIA_STORAGE_URL}/uploads/${encodeURIComponent(filename)}`, {
-        method: "DELETE",
-        mode: "cors"
-      });
+    const base = window.MEDIA_STORAGE_URL.replace(/\/$/, "");
+    const parsed = new URL(fileUrl, base);
+    const baseOrigin = new URL(base).origin;
+    const isHf = parsed.hostname === "huggingface.co" || parsed.hostname.endsWith(".huggingface.co");
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    const rawName = parts[parts.length - 1];
+    if (!rawName || parts[parts.length - 2] !== "uploads" || (parsed.origin !== baseOrigin && !isHf)) {
+      return false;
     }
-  } catch (e) {}
+    const filename = decodeURIComponent(rawName);
+    if (filename.toLowerCase().endsWith(".json")) return false;
+    const res = await fetch(`${base}/uploads/${encodeURIComponent(filename)}`, {
+      method: "DELETE",
+      mode: "cors"
+    });
+    return res.ok;
+  } catch (e) {
+    return false;
+  }
 };
 </script>
