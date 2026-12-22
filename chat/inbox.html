@@ -1939,15 +1939,21 @@ let serverOffset = 0;
 let lastTimeSync = 0;
 let isTyping = false;
 let typingTimeout = null;
+let typingHideTimer = null;
 let listScrollPosition = 0;
 const renderedMessageKeys = new Set();
+const pendingMessageKeys = new Set();
 
 let chatWs = null;
 let chatPing = null;
 let chatReconnectTimer = null;
 let chatRetry = 0;
+let chatEtag = null;
+let chatEtagChatId = null;
 let typingWs = null;
 let typingPing = null;
+let typingReconnectTimer = null;
+let typingRetry = 0;
 
 let replyingTo = null;
 let editingMsgKey = null;
@@ -1994,7 +2000,7 @@ const contextMenu = document.getElementById('contextMenu');
 function syncFromShared() {
   myFriendsMap = window.friendsMap || {};
   if (currentChatId && window.friendsReady && !myFriendsMap[currentChatId]) {
-    window.closeChat();
+    window.closeChat(false, true);
   }
   scheduleFriendsRender();
 }
@@ -2002,8 +2008,9 @@ window.addEventListener("friendsMapUpdated", syncFromShared);
 
 async function compressImage(file, maxSize = 1280, quality = 0.75) {
   if (file.type === 'image/gif') return file;
+  let bitmap = null;
   try {
-    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
     const scale = Math.min(1, maxSize / Math.max(bitmap.width, bitmap.height));
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(bitmap.width * scale);
@@ -2013,12 +2020,17 @@ async function compressImage(file, maxSize = 1280, quality = 0.75) {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    bitmap = null;
 
     const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', quality));
     if (!blob || blob.size >= file.size) return file;
 
     return new File([blob], file.name.replace(/\.\w+$/, '.jpg'), { type: 'image/jpeg' });
   } catch (err) {
+    if (bitmap) {
+      try { bitmap.close(); } catch (e) {}
+    }
     return file;
   }
 }
@@ -2127,9 +2139,17 @@ function scrollToBottom() {
 function showTypingIndicator() {
   const indicator = document.getElementById('typingIndicator');
   if (indicator) indicator.style.display = "block";
+  if (typingHideTimer) clearTimeout(typingHideTimer);
+  typingHideTimer = setTimeout(() => {
+    hideTypingIndicator();
+  }, 5500);
 }
 
 function hideTypingIndicator() {
+  if (typingHideTimer) {
+    clearTimeout(typingHideTimer);
+    typingHideTimer = null;
+  }
   const indicator = document.getElementById('typingIndicator');
   if (indicator) indicator.style.display = "none";
 }
@@ -2202,14 +2222,12 @@ function checkAndToggleChatEmptyState() {
 }
 
 function touchFriend(chatId, text, timestamp) {
-  if (!chatId) return Promise.resolve();
+  if (!chatId || !myFriendsMap[chatId]) return Promise.resolve();
 
-  if (myFriendsMap[chatId]) {
-    myFriendsMap[chatId].lastMessageText = text;
-    myFriendsMap[chatId].lastTimestamp = timestamp;
-    myFriendsMap[chatId].lastSender = myNickname;
-    scheduleFriendsRender();
-  }
+  myFriendsMap[chatId].lastMessageText = text;
+  myFriendsMap[chatId].lastTimestamp = timestamp;
+  myFriendsMap[chatId].lastSender = myNickname;
+  scheduleFriendsRender();
 
   return fetch(`${baseUrl}/friends/${chatId}.json`, {
     method: "PATCH",
@@ -2236,9 +2254,12 @@ async function refreshLastPreview(chatId) {
     if (!myFriendsMap[chatId]) return;
     const pText = previewText(last);
     const pSender = last ? last.nickname : null;
+    const pTs = last ? (Number(last.timestamp) || 0) : 0;
 
     myFriendsMap[chatId].lastMessageText = pText;
+    myFriendsMap[chatId].lastTimestamp = pTs;
     if (pSender) myFriendsMap[chatId].lastSender = pSender;
+    else delete myFriendsMap[chatId].lastSender;
     scheduleFriendsRender();
 
     await fetch(`${baseUrl}/friends/${chatId}.json`, {
@@ -2246,7 +2267,8 @@ async function refreshLastPreview(chatId) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         lastMessageText: pText,
-        ...(pSender ? { lastSender: pSender } : {})
+        lastTimestamp: pTs,
+        lastSender: pSender
       })
     });
   } catch (e) {}
@@ -2379,14 +2401,32 @@ document.getElementById('contextDeleteBtn').addEventListener('click', async () =
     }
 
     if (isConfirmed) {
+      if (editingMsgKey === msgKey) clearEdit();
+      const rowEl = document.querySelector(`.msg-row[data-key="${CSS.escape(msgKey)}"]`);
+      const parentEl = rowEl ? rowEl.parentNode : null;
+      const nextSibling = rowEl ? rowEl.nextSibling : null;
+
       removeMessageFromDOM(msgKey);
       renderedMessageKeys.delete(msgKey);
+
       try {
-        await fetch(`${baseUrl}/messages/${chatId}/${msgKey}.json`, { method: "DELETE" });
-      } catch (err) {}
-      if (targetMsg.type === 'image' || targetMsg.type === 'audio') safeDeleteMedia(targetMsg.url);
-      const friend = myFriendsMap[chatId];
-      if (friend && friend.lastTimestamp === targetMsg.timestamp) refreshLastPreview(chatId);
+        const res = await fetch(`${baseUrl}/messages/${chatId}/${msgKey}.json`, { method: "DELETE" });
+        if (!res.ok) throw new Error("Delete failed");
+        if (targetMsg.type === 'image' || targetMsg.type === 'audio') safeDeleteMedia(targetMsg.url);
+        const friend = myFriendsMap[chatId];
+        if (friend && friend.lastTimestamp === targetMsg.timestamp) refreshLastPreview(chatId);
+      } catch (err) {
+        if (currentChatId === chatId && rowEl && parentEl && !document.querySelector(`.msg-row[data-key="${CSS.escape(msgKey)}"]`)) {
+          renderedMessageKeys.add(msgKey);
+          if (nextSibling && nextSibling.parentNode === parentEl) {
+            parentEl.insertBefore(rowEl, nextSibling);
+          } else {
+            parentEl.appendChild(rowEl);
+          }
+          checkAndToggleChatEmptyState();
+        }
+        if (window.AlertKit && AlertKit.error) AlertKit.error("Delete Failed", "Failed to delete message.");
+      }
     }
   } else {
     hideContextMenu();
@@ -2424,9 +2464,10 @@ function addMessageInteractions(div, msg, isMe) {
   div.addEventListener('touchmove', e => {
     if (holdTriggered || !dragging) return;
     const dx = e.touches[0].clientX - startX;
-    if (Math.abs(e.touches[0].clientY - startY) > Math.abs(dx) || Math.abs(dx) > 10) clearTimeout(holdTimer);
+    const dy = Math.abs(e.touches[0].clientY - startY);
+    if (dy > Math.abs(dx) || Math.abs(dx) > 10) clearTimeout(holdTimer);
 
-    if ((isMe ? dx < 0 : dx > 0)) {
+    if (dy < Math.abs(dx) && (isMe ? dx < 0 : dx > 0)) {
       const moveX = Math.min(Math.abs(dx), 60) * (isMe ? -1 : 1);
       div.style.transform = `translateX(${moveX}px)`;
       div.classList.add('swiping');
@@ -2449,7 +2490,9 @@ function addMessageInteractions(div, msg, isMe) {
       forwardBtn.style.transform = '';
       forwardBtn.style.transition = '';
     }
-    if ((isMe ? e.changedTouches[0].clientX - startX < -60 : e.changedTouches[0].clientX - startX > 60)) setReply(msg);
+    const dx = e.changedTouches[0].clientX - startX;
+    const dy = Math.abs(e.changedTouches[0].clientY - startY);
+    if (dy < 40 && (isMe ? dx < -60 : dx > 60)) setReply(msg);
   });
 }
 
@@ -2461,6 +2504,7 @@ async function pushChatMessage(message) {
   const body = { ...message };
   message.key = key;
 
+  pendingMessageKeys.add(key);
   renderedMessageKeys.add(key);
   appendMessageToChat(message, true);
   scrollToBottom();
@@ -2479,6 +2523,8 @@ async function pushChatMessage(message) {
     renderedMessageKeys.delete(key);
     refreshLastPreview(chatId);
     if (window.AlertKit && AlertKit.error) AlertKit.error("Send Failed", "Failed to deliver message.");
+  } finally {
+    pendingMessageKeys.delete(key);
   }
 }
 
@@ -2530,13 +2576,18 @@ window.addEventListener('nicknameUpdated', (e) => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   syncServerTime();
-  if (currentChatId && (!chatWs || chatWs.readyState > 1)) {
-    initChatWs(currentChatId);
+  if (currentChatId) {
+    if (!chatWs || chatWs.readyState > 1) {
+      initChatWs(currentChatId);
+    }
+    if (!typingWs || typingWs.readyState > 1) {
+      initTypingWs(currentChatId);
+    }
   }
 });
 
 function setupEventListeners() {
-  msgInput.addEventListener('keypress', (e) => {
+  msgInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendMessage();
@@ -2607,136 +2658,271 @@ function detachChatWs() {
     try { chatWs.onclose = null; chatWs.close(); } catch (e) {}
     chatWs = null;
   }
+  chatRetry = 0;
+  chatEtag = null;
+  chatEtagChatId = null;
+
+  if (typingReconnectTimer) { clearTimeout(typingReconnectTimer); typingReconnectTimer = null; }
   if (typingPing) { clearInterval(typingPing); typingPing = null; }
   if (typingWs) {
     try { typingWs.onclose = null; typingWs.close(); } catch (e) {}
     typingWs = null;
+  }
+  typingRetry = 0;
+}
+
+function initTypingWs(chatId) {
+  if (!chatId) return;
+  if (typingWs && typingWs._chatId === chatId && (typingWs.readyState === WebSocket.OPEN || typingWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  if (typingReconnectTimer) { clearTimeout(typingReconnectTimer); typingReconnectTimer = null; }
+  if (typingPing) { clearInterval(typingPing); typingPing = null; }
+  if (typingWs) {
+    try { typingWs.onclose = null; typingWs.close(); } catch (e) {}
+    typingWs = null;
+  }
+
+  let sock;
+  try {
+    sock = new WebSocket(`${wsProto}//${wsHost}/ws/typing/${chatId}`);
+    sock._chatId = chatId;
+    typingWs = sock;
+  } catch (e) {
+    return;
+  }
+
+  sock.onopen = () => {
+    typingRetry = 0;
+    if (typingPing) clearInterval(typingPing);
+    typingPing = setInterval(() => {
+      if (typingWs === sock && sock.readyState === WebSocket.OPEN) {
+        sock.send(JSON.stringify({ type: 'ping' }));
+      }
+    }, 25000);
+    try {
+      sock.send(JSON.stringify({ type: "onDisconnectDelete", path: currentUserId }));
+    } catch (e) {}
+    if (isTyping && currentChatId === chatId) {
+      sendTyping(true);
+    }
+  };
+
+  sock.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (!msg || msg.event === 'ping' || msg.event === 'pong' || msg.event === 'time' || msg.event === 'onDisconnectAck' || msg.event === 'writeAck') return;
+      if (currentChatId !== chatId || typingWs !== sock) return;
+
+      if (msg.event === 'connected') {
+        const data = msg.data || {};
+        const typingUsers = Object.keys(data).filter(id => id !== currentUserId);
+        if (typingUsers.length > 0) showTypingIndicator();
+        else hideTypingIndicator();
+        return;
+      }
+
+      const typingUserId = (msg.path || '').split('/').filter(Boolean)[0];
+      if (!typingUserId) {
+        if (msg.event === 'delete' || msg.data === null) {
+          hideTypingIndicator();
+        } else if (msg.event === 'patch' && msg.data && typeof msg.data === 'object') {
+          const active = Object.entries(msg.data).some(([id, val]) => id !== currentUserId && val !== null);
+          const cleared = Object.entries(msg.data).some(([id, val]) => id !== currentUserId && val === null);
+          if (active) showTypingIndicator();
+          else if (cleared) hideTypingIndicator();
+        }
+        return;
+      }
+      if (typingUserId !== currentUserId) {
+        if (msg.event === 'delete' || msg.data === null) {
+          hideTypingIndicator();
+        } else {
+          showTypingIndicator();
+        }
+      }
+    } catch (e) {}
+  };
+
+  sock.onclose = () => {
+    if (typingWs !== sock) return;
+    if (typingPing) { clearInterval(typingPing); typingPing = null; }
+    typingWs = null;
+    if (currentChatId === chatId && !document.hidden) {
+      const delay = Math.min(15000, 1000 * 2 ** typingRetry++) + Math.random() * 500;
+      typingReconnectTimer = setTimeout(() => {
+        if (currentChatId === chatId && !document.hidden) initTypingWs(chatId);
+      }, delay);
+    }
+  };
+}
+
+function handleMessageEvent(chatId, eventType, path, data) {
+  const parts = (path || '').split('/').filter(Boolean);
+
+  if (parts.length === 0) {
+    if (eventType === 'delete' || data === null) {
+      document.querySelectorAll('#chatLog .msg-row[data-key]').forEach(row => {
+        const k = row.getAttribute('data-key');
+        if (k && !pendingMessageKeys.has(k)) {
+          renderedMessageKeys.delete(k);
+          row.remove();
+        }
+      });
+      checkAndToggleChatEmptyState();
+    } else if (eventType === 'patch' && data && typeof data === 'object') {
+      Object.entries(data).forEach(([k, v]) => {
+        handleMessageEvent(chatId, v === null ? 'delete' : 'put', k, v);
+      });
+    }
+    return;
+  }
+
+  const key = parts[0];
+  if (parts.length > 1) {
+    if (parts.length === 2) {
+      updateMessageInDOM({ key, [parts[1]]: eventType === 'delete' ? null : data });
+    }
+    return;
+  }
+
+  if (eventType === 'delete' || data === null) {
+    if (editingMsgKey === key) clearEdit();
+    renderedMessageKeys.delete(key);
+    removeMessageFromDOM(key);
+  } else if (eventType === 'patch') {
+    updateMessageInDOM({ ...data, key });
+  } else if (eventType === 'put' && data && typeof data === 'object') {
+    const messageData = { ...data, key };
+    if (document.querySelector(`.msg-row[data-key="${CSS.escape(key)}"]`)) {
+      updateMessageInDOM(messageData);
+    } else if (!renderedMessageKeys.has(key)) {
+      renderedMessageKeys.add(key);
+      appendMessageToChat(messageData, messageData.nickname === myNickname);
+      markSeen(chatId);
+    }
   }
 }
 
 function initChatWs(chatId) {
   if (!chatId) return;
   if (chatWs && chatWs._chatId === chatId && (chatWs.readyState === WebSocket.OPEN || chatWs.readyState === WebSocket.CONNECTING)) {
+    initTypingWs(chatId);
     return;
   }
 
-  detachChatWs();
+  if (chatReconnectTimer) { clearTimeout(chatReconnectTimer); chatReconnectTimer = null; }
+  if (chatPing) { clearInterval(chatPing); chatPing = null; }
+  if (chatWs) {
+    try { chatWs.onclose = null; chatWs.close(); } catch (e) {}
+    chatWs = null;
+  }
 
+  let wsUrl = `${wsProto}//${wsHost}/ws/messages/${chatId}?orderBy=%22%24key%22&limitToLast=${MESSAGE_LIMIT}`;
+  if (chatEtag && chatEtagChatId === chatId) {
+    wsUrl += `&etag=${encodeURIComponent(chatEtag)}`;
+  }
+
+  let sock;
   try {
-    chatWs = new WebSocket(`${wsProto}//${wsHost}/ws/messages/${chatId}?orderBy=%22%24key%22&limitToLast=${MESSAGE_LIMIT}`);
-    chatWs._chatId = chatId;
+    sock = new WebSocket(wsUrl);
+    sock._chatId = chatId;
+    chatWs = sock;
   } catch (e) {
     return;
   }
 
-  chatWs.onopen = () => {
+  sock.onopen = () => {
     chatRetry = 0;
     if (chatPing) clearInterval(chatPing);
     chatPing = setInterval(() => {
-      if (chatWs && chatWs.readyState === WebSocket.OPEN) {
-        chatWs.send(JSON.stringify({ type: 'ping' }));
+      if (chatWs === sock && sock.readyState === WebSocket.OPEN) {
+        sock.send(JSON.stringify({ type: 'ping' }));
       }
     }, 25000);
   };
 
-  chatWs.onmessage = (event) => {
+  sock.onmessage = (event) => {
     try {
       const msg = JSON.parse(event.data);
       if (!msg || msg.event === 'ping' || msg.event === 'pong' || msg.event === 'time' || msg.event === 'onDisconnectAck' || msg.event === 'writeAck') return;
-      if (currentChatId !== chatId) return;
+      if (currentChatId !== chatId || chatWs !== sock) return;
 
       if (msg.event === 'connected') {
+        if (msg.etag) {
+          chatEtag = msg.etag;
+          chatEtagChatId = chatId;
+        }
+        if (msg.notModified) {
+          checkAndToggleChatEmptyState();
+          return;
+        }
+        const chatDiv = document.getElementById('chatLog');
+        const hadRows = !!(chatDiv && chatDiv.querySelector('.msg-row[data-key]'));
+        const stickToBottom = !hadRows || (chatDiv.scrollHeight - chatDiv.scrollTop - chatDiv.clientHeight < 150);
+        const incomingKeys = new Set();
         const allMsgs = msg.data;
+
         if (allMsgs && typeof allMsgs === 'object') {
-          const list = Object.entries(allMsgs).map(([k, v]) => ({ ...v, key: k }));
-          list.sort((a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0));
-          list.slice(-MESSAGE_LIMIT).forEach(m => {
-            if (!renderedMessageKeys.has(m.key)) {
+          const list = Object.entries(allMsgs)
+            .filter(([, v]) => v && typeof v === 'object')
+            .map(([k, v]) => ({ ...v, key: k }))
+            .sort((a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0))
+            .slice(-MESSAGE_LIMIT);
+          list.forEach(m => {
+            incomingKeys.add(m.key);
+            const existingRow = document.querySelector(`.msg-row[data-key="${CSS.escape(m.key)}"]`);
+            if (existingRow) {
+              const prev = existingRow._msg || {};
+              if (
+                prev.text !== m.text ||
+                !!prev.edited !== !!m.edited ||
+                prev.url !== m.url ||
+                prev.type !== m.type
+              ) {
+                updateMessageInDOM(m);
+              }
+              renderedMessageKeys.add(m.key);
+            } else {
               renderedMessageKeys.add(m.key);
               appendMessageToChat(m, m.nickname === myNickname);
             }
           });
-          scrollToBottom();
         }
+
+        if (chatDiv) {
+          chatDiv.querySelectorAll('.msg-row[data-key]').forEach(row => {
+            const k = row.getAttribute('data-key');
+            if (k && !incomingKeys.has(k) && !pendingMessageKeys.has(k)) {
+              if (editingMsgKey === k) clearEdit();
+              renderedMessageKeys.delete(k);
+              row.remove();
+            }
+          });
+        }
+
+        if (stickToBottom) scrollToBottom();
         checkAndToggleChatEmptyState();
         return;
       }
 
-      const key = (msg.path || '').split('/').filter(Boolean)[0];
-
-      if (msg.event === 'delete' || msg.data === null) {
-        if (key) {
-          renderedMessageKeys.delete(key);
-          removeMessageFromDOM(key);
-        }
-      } else if (msg.event === 'patch') {
-        if (key) {
-          updateMessageInDOM({ ...msg.data, key });
-        }
-      } else if (msg.event === 'put') {
-        if (key && !renderedMessageKeys.has(key)) {
-          renderedMessageKeys.add(key);
-          const messageData = { ...msg.data, key };
-          appendMessageToChat(messageData, messageData.nickname === myNickname);
-          markSeen(chatId);
-        }
-      }
+      handleMessageEvent(chatId, msg.event, msg.path, msg.data);
     } catch (e) {}
   };
 
-  chatWs.onclose = () => {
-    if (chatPing) clearInterval(chatPing);
+  sock.onclose = () => {
+    if (chatWs !== sock) return;
+    if (chatPing) { clearInterval(chatPing); chatPing = null; }
+    chatWs = null;
     if (currentChatId === chatId && !document.hidden) {
       const delay = Math.min(15000, 1000 * 2 ** chatRetry++) + Math.random() * 500;
       chatReconnectTimer = setTimeout(() => {
-        if (currentChatId === chatId) initChatWs(chatId);
+        if (currentChatId === chatId && !document.hidden) initChatWs(chatId);
       }, delay);
     }
   };
 
-  try {
-    typingWs = new WebSocket(`${wsProto}//${wsHost}/ws/typing/${chatId}`);
-    typingWs.onopen = () => {
-      if (typingPing) clearInterval(typingPing);
-      typingPing = setInterval(() => {
-        if (typingWs && typingWs.readyState === WebSocket.OPEN) {
-          typingWs.send(JSON.stringify({ type: 'ping' }));
-        }
-      }, 25000);
-      try {
-        typingWs.send(JSON.stringify({ type: "onDisconnectDelete", path: currentUserId }));
-      } catch (e) {}
-    };
-
-    typingWs.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (!msg || msg.event === 'ping' || msg.event === 'pong' || msg.event === 'time' || msg.event === 'onDisconnectAck' || msg.event === 'writeAck') return;
-        if (currentChatId !== chatId) return;
-
-        if (msg.event === 'connected') {
-          const data = msg.data || {};
-          const typingUsers = Object.keys(data).filter(id => id !== currentUserId);
-          if (typingUsers.length > 0) showTypingIndicator();
-          else hideTypingIndicator();
-          return;
-        }
-
-        const typingUserId = (msg.path || '').split('/').filter(Boolean)[0];
-        if (typingUserId && typingUserId !== currentUserId) {
-          if (msg.event === 'delete' || msg.data === null) {
-            hideTypingIndicator();
-          } else {
-            showTypingIndicator();
-          }
-        }
-      } catch (e) {}
-    };
-
-    typingWs.onclose = () => {
-      if (typingPing) clearInterval(typingPing);
-    };
-  } catch (e) {}
+  initTypingWs(chatId);
 }
 
 function markActiveFriend() {
@@ -2787,9 +2973,11 @@ window.openChat = function(chatId, friendName) {
   } catch (e) {}
 
   stopTyping();
+  detachChatWs();
 
   document.getElementById('chatLog').innerHTML = '';
   renderedMessageKeys.clear();
+  pendingMessageKeys.clear();
   hideTypingIndicator();
   clearReply();
   clearEdit();
@@ -3014,18 +3202,24 @@ function sendMessage() {
   if (editingMsgKey) {
     const key = editingMsgKey;
     const ts = editingMsgTs;
+    clearEdit();
     fetch(`${baseUrl}/messages/${chatId}/${key}.json`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: content, edited: true })
-    }).then(() => {
+    }).then(res => {
+      if (!res.ok) throw new Error("Edit failed");
+      if (currentChatId === chatId) {
+        updateMessageInDOM({ key, text: content, edited: true });
+      }
       const friend = myFriendsMap[chatId];
       if (friend && friend.lastTimestamp === ts) {
         const preview = content.substring(0, 30) + (content.length > 30 ? '...' : '');
         touchFriend(chatId, preview, ts);
       }
-    }).catch(() => {});
-    clearEdit();
+    }).catch(() => {
+      if (window.AlertKit && AlertKit.error) AlertKit.error("Edit Failed", "Failed to edit message.");
+    });
   } else {
     const message = { nickname: myNickname, text: content, timestamp: now(), type: "text" };
 
@@ -3098,8 +3292,8 @@ function showUploadingBubble() {
   return row;
 }
 
-window.closeChat = function (fromPopstate = false) {
-  if (fromPopstate !== true && history.state && history.state.chat && !history.state.direct) {
+window.closeChat = function (fromPopstate = false, skipBack = false) {
+  if (fromPopstate !== true && skipBack !== true && history.state && history.state.chat && !history.state.direct) {
     history.back();
     return;
   }
@@ -3112,6 +3306,7 @@ window.closeChat = function (fromPopstate = false) {
   clearEdit();
   document.getElementById('chatLog').innerHTML = '';
   renderedMessageKeys.clear();
+  pendingMessageKeys.clear();
   currentChatId = null;
   window.currentInboxChatId = null;
   currentFriendName = "";
@@ -3180,6 +3375,13 @@ function appendMessageToChat(msg, isMe) {
     } else if (msg.type === "audio") {
       if (window.MediaHub) {
         bubble.appendChild(MediaHub.createAudioBubble(url, msg.duration));
+      } else {
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.preload = "metadata";
+        audio.src = url;
+        audio.style.maxWidth = "220px";
+        bubble.appendChild(audio);
       }
     } else {
       const img = document.createElement("img");
@@ -3251,7 +3453,7 @@ window.unfriend = async function (chatId) {
   }
 
   if (isConfirmed) {
-    if (currentChatId === chatId) window.closeChat();
+    if (currentChatId === chatId) window.closeChat(false, true);
     delete myFriendsMap[chatId];
 
     try {
